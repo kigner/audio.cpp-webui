@@ -9,11 +9,11 @@
 <p align="center"><strong>你的本地声音工作室</strong><br />语音合成 · 语音识别 · 音乐与音效 · 实时语音 · 视频翻译配音</p>
 
 > [!IMPORTANT]
-> **0.7.6 已发布**
+> **0.7.7 已发布**
 >
-> 新增实时翻译与 WAV 下载，扩展和更新模型，升级 CPU / CUDA / Vulkan 后端；首次打开按浏览器语言选择中英文，并提供侧栏语言快捷切换。
+> 合并上游 audio.cpp v0.9.4–v0.9.7 后端，升级 CPU / CUDA / Vulkan 运行时；模型中心扩展到 **158 个家族 / 227 个条目**：新增 Nemotron 3.5 Transcribe 30B（说话人分离，可磁盘卸载专家）、M5-TTS（普通话/粤语/四川话克隆，流式）、ZONOS2 / ZONOS3-Mini（九语言克隆，44.1 kHz 流式）、SoulX-Singer（歌声合成/转换）、Real-time RE-USE 与 Voice Isolator（实时增强/人声隔离）等 30 个条目；IndexTTS2 新增分段流式。
 >
-> **[查看 0.7.6 发布页](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.6)。** 已安装 0.7.0 及以上整合包的用户，关闭程序后运行 **`update.bat`**；模型、音色、生成结果和个人配置会保留。首次使用或从 0.6.x 及更早版本升级，请先下载 [0.7.0 完整版整合包](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.0)，再运行 `update.bat` 更新到 0.7.6。
+> **[查看 0.7.7 发布页](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7)。** 已安装 0.7.0 及以上整合包的用户，关闭程序后运行 **`update.bat`**；模型、音色、生成结果和个人配置会保留。首次使用或从 0.6.x 及更早版本升级，请先下载 [0.7.0 完整版整合包](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.0)，再运行 `update.bat` 更新到 0.7.7。
 
 <p align="center">
   <a href="webui/README.zh.md">中文使用说明</a> ·

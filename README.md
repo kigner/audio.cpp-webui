@@ -9,11 +9,11 @@
 <p align="center"><strong>Your local audio studio</strong><br />Speech synthesis · Speech recognition · Music and sound effects · Realtime voice · Video translation and dubbing</p>
 
 > [!IMPORTANT]
-> **Version 0.7.6 is available**
+> **Version 0.7.7 is available**
 >
-> Live translation with WAV downloads, new and updated models, refreshed CPU / CUDA / Vulkan runtimes, and automatic Chinese / English selection from your browser language with a sidebar language shortcut.
+> Upstream audio.cpp v0.9.4–v0.9.7 merged with refreshed CPU / CUDA / Vulkan runtimes; Model center grows to **158 families / 227 entries**: Nemotron 3.5 Transcribe 30B (diarization, disk-offloadable experts), M5-TTS (Mandarin/Cantonese/Sichuanese cloning, streaming), ZONOS2 / ZONOS3-Mini (nine-language cloning, 44.1 kHz streaming), SoulX-Singer (singing synthesis/conversion), Real-time RE-USE and Voice Isolator, plus 30 entries in total; IndexTTS2 gains segment streaming.
 >
-> **[View the 0.7.6 release](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.6).** Using a portable package based on 0.7.0 or later? Close the app and run **`update.bat`**; your models, voices, outputs and personal settings are preserved. For a first installation or an upgrade from 0.6.x or earlier, download the [complete 0.7.0 package](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.0), then run `update.bat` to reach 0.7.6.
+> **[View the 0.7.7 release](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7).** Using a portable package based on 0.7.0 or later? Close the app and run **`update.bat`**; your models, voices, outputs and personal settings are preserved. For a first installation or an upgrade from 0.6.x or earlier, download the [complete 0.7.0 package](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.0), then run `update.bat` to reach 0.7.7.
 
 <p align="center">
   <a href="webui/README.md">User guide</a> ·

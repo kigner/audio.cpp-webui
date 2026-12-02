@@ -102,7 +102,7 @@ class V060BackendCompatibilityTests(unittest.TestCase):
             "zipvoice": 24000,
             # 上游 v0.9.x 为 IndexTTS2 增加分段流式；S2Mel vocoder 输出 22050。
             "index_tts2": 22050,
-            # 0.8.0 接入的上游 v0.9.4–v0.9.7 新流式 TTS。
+            # 0.7.7 接入的上游 v0.9.4–v0.9.7 新流式 TTS。
             "gigaedge_tts": 24000,
             "m5_tts": 24000,
             "pocket_tts_small": 24000,

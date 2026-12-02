@@ -640,7 +640,7 @@ def localize_parameter(param):
     return p
 
 
-# 上游 v0.9.4–v0.9.7 新增规格选项（0.8.0 模型中心接入时补齐）
+# 上游 v0.9.4–v0.9.7 新增规格选项（0.7.7 模型中心接入时补齐）
 LABELS.update({
     'window_hop_sec': '转写窗口跳跃（秒）',
     'draft_block': '投机解码块长',
