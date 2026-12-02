@@ -1174,6 +1174,9 @@ _UPDATED_STREAMING_RATES = {
     # 上游 v0.9.x 为 IndexTTS2 增加了分段流式（docs/models/index_tts2.md），
     # 输出经 S2Mel vocoder，采样率 22050。
     "index_tts2": 22050,
+    # 0.8.0 接入的上游 v0.9.4–v0.9.7 新流式 TTS（采样率见各 docs/models/*.md）。
+    "gigaedge_tts": 24000, "m5_tts": 24000, "pocket_tts_small": 24000,
+    "zonos2": 44100, "zonos3": 44100,
 }
 
 

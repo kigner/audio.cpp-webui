@@ -4,5 +4,8 @@
   "voxcpm2.load_denoiser": "The runtime explicitly rejects enabled denoise; do not offer this unsupported path.",
   "voxcpm2.denoiser": "The runtime rejects this option.",
   "cosyvoice3.conv_weight_type": "Legacy no-op: the session erases this option before validation; it never selects convolution storage.",
-  "firered_audio.helper_graph_arena_mb": "Legacy no-op: the session erases this option before validation; it never affects allocation."
+  "firered_audio.helper_graph_arena_mb": "Legacy no-op: the session erases this option before validation; it never affects allocation.",
+  "zonos2.attention": "Component label inside assets.cpp validation error messages, not a session option.",
+  "zonos3.attention": "Component label inside assets.cpp validation error messages, not a session option.",
+  "granite_speech5.": "String-concatenation prefix in the session's graph-arena option lookup, not a literal option name."
 }
