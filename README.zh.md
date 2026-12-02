@@ -185,41 +185,48 @@ AUDIOCPP_BACKEND=cpu ./venv/bin/python webui/webui.py
 
 ## 模型支持
 
-Aixora Audio 0.7.6 的模型中心提供 **133 个模型家族、197 个模型条目**，比 0.7.5 **新增 13 个条目**。条目区分模型版本和任务，同一家族可出现在多个用途分类中。选择模型后，可以在界面中查看语言、参考输入和参数。
+Aixora Audio 的模型中心提供 **158 个模型家族、227 个模型条目**，本轮合并上游 audio.cpp v0.9.4–v0.9.7 后**新增 30 个条目**。条目区分模型版本和任务，同一家族可出现在多个用途分类中。选择模型后，可以在界面中查看语言、参考输入和参数。
 
-### 0.7.6 新增与扩展模型
+### 本轮新增与扩展模型（合并上游 v0.9.4–v0.9.7）
 
 | 模型 / 版本 | 功能 | 获取与使用方式 |
 |---|---|---|
-| LFM3-Audio 2B | 多语种语音识别、语音合成、语音对话；用于实时翻译场景 | 模型中心下载；离线识别、24 kHz 流式语音、38 个内置音色；语音回复在问题输入结束后开始 |
-| Gradium Phonon 31M English | 英语流式语音合成 | 模型中心下载；附带默认音色，可使用音色嵌入文件，不支持参考录音克隆 |
-| Magenta RealTime 2 Small / Base | 48 kHz 立体声纯音乐生成，支持流式播放 | 模型中心下载；支持风格描述、参考音频和可选的钢琴卷帘控制 |
-| Earshot VAD | 语音段检测，可调整阈值、静音时长与前后留白 | 权重已附带，使用 CPU |
-| Music Flamingo 2601 | 分析音乐中的乐器、节奏、风格和情绪 | 模型中心下载；输入问题或指令，返回文字结果 |
-| Irodori-TTS v4.1 Small MeanFlow | 日语语音合成与声音设计 | 模型中心下载；合成与声音设计两个条目共用同一模型包 |
-| Underdog Bark 3.0 Standard / Plus / Pro | 英语离线与缓冲式流式语音识别 | 手动安装转换后的 GGUF 权重，不提供一键下载 |
+| Nemotron 3.5 Transcribe 30B | 30B MoE 语音转写，支持说话人分离、指令与时间戳 | 模型中心下载；可将专家卸载到磁盘/内存，显存可低于 7 GB |
+| M5-TTS 50M | 普通话、粤语、四川话与英德法日韩的克隆合成 | 模型中心下载；24 kHz 流式输出，另有 customvoice 预设音色包 |
+| ZONOS2 / ZONOS3-Mini | 九语言（含中/日/英/韩）说话人嵌入克隆合成 | 模型中心下载；44.1 kHz 流式输出；ZONOS2 Q8 包约 8.8 GB |
+| Reverb-TTS / VoxMel 0.6B | 七语言零样本克隆 / 中英合成与克隆 | 模型中心下载 |
+| GigaEdge TTS、kale-tts-1（Nano / Tiny）、PocketTTS Small（18M / 7M）、tiny-voca | 俄语、英语等轻量合成 | 模型中心下载；GigaEdge 与 PocketTTS Small 支持 24 kHz 流式 |
+| Edda ASR、Fluid Speech Pro（含 Clean 净文本版）、Granite Speech 5.0 2B、Haas-ja、Phonon-2 | 丹麦语、25 种欧洲语言、英法德西葡日、日语、英语（热词）识别 | 模型中心下载 |
+| LFM D1-Omni 2B | 语音理解：对音频内容提问并返回文字答案、分类评分 | 模型中心下载 |
+| SoulX-Singer（SVS / SVC） | 参考音色的歌声合成与歌声转换，中/英/粤 | 模型中心下载；SVS 需上游格式的音素/音符元数据 |
+| MuLaCover / MOSS-SoundEffect v2 / Foundation-1 | 参考音频翻唱 / 文字生成音效 / 乐器与循环生成 | 前两者模型中心下载；Foundation-1 需手动转换权重 |
+| Dettato / ROSVOT | 多乐器转谱与歌声转谱 | 模型中心下载 |
+| Real-time RE-USE / Voice Isolator v1（实时 / 离线） | 因果实时语音增强与 48 kHz 人声隔离 | 模型中心下载 |
+| IndexTTS2 分段流式 | 中英声音克隆合成新增流式输出 | 已装用户直接可用；22050 Hz 分段流式 |
+
+上一轮（0.7.6）新增的 LFM3-Audio 2B、Gradium Phonon、Magenta RealTime 2、Earshot VAD、Music Flamingo、Irodori-TTS v4.1 与 Underdog Bark 3.0 均已列入下方分类总表。
 
 ### 按用途分类的模型总表
 
 | 类别 | 支持的模型 |
 |---|---|
-| 语音合成与声音设计 | OmniVoice、Pocket TTS、DotTTS（SOAR / MeanFlow / Edit）、NeuTTS 2E、Qwen3-TTS（0.6B / 1.7B）<br>MioTTS 1.7B、VoxCPM2、VibeVoice 1.5B、IndexTTS2 / IndexTTS2.5、Irodori-TTS（v4.1 MeanFlow / v4 / v3）<br>MOSS-TTS-Local v1.5、MOSS-TTS-Nano 100M、Supertonic 3、Higgs Audio v3 TTS 4B、Fish Audio S2 Pro<br>GLM-TTS、Llama-OuteTTS 1.0 1B、VieNeu-TTS v3 Turbo、Inflect Micro v2、DramaBox<br>Confucius4-TTS、Habibi / F5-TTS、MagpieTTS Multilingual 357M、Chatterbox、MOSS-VoiceGenerator<br>Audio8 TTS Preview 0.6B、AuK、BreezeTTS 2、Chatterbox Turbo、CosyVoice3<br>Echo-TTS、FireRedTTS3、KittenTTS Mini 0.8、Kitten TTS 2、Kokoro 82M<br>KugelAudio-0-Open、Maya1、MiraTTS、MOSS-TTS-v1.5、MOSS-TTSD<br>Piper TTS、sanoTTS Nano、Soprano、Sopro V2 Turbo、VoxCPM1、ZipVoice<br>Fish Audio Drama 3 / Drama3-small、Ming 3.0 TTS 0.5B、Ming 3.0 Audio Tiny、XTTS v2、Voxtral 4B TTS<br>Plapre 3、LFM2.5-Audio（英语 / 日语）、LFM3-Audio 2B、Gradium Phonon 31M、FireRedAudio |
-| 语音识别与音频理解 | Qwen3-ASR（0.6B / 1.7B）、Citrinet ASR、Nemotron 3.5 ASR 0.6B、Higgs Audio v3 STT、Hviske（v5.3 / v6）<br>VibeVoice ASR、Voxtral Mini 4B Realtime、Fun-ASR-Nano 2512、Parakeet-TDT 0.6B v3、Kroko Community ASR<br>SenseVoice-Small、Audio8-ASR-0.1B、Audio Flamingo 3 / Next、Canary 180M Flash、Cohere Transcribe<br>Confucius4-R2T2、CrisperWhisper 2.0、FireRedAudio、GigaAM ASR、Granite Speech 5.0 470M TurboCTC<br>Index-Echo-S2TT、LFM2.5-Audio（英语 / 日语）、Moonshine Streaming ASR、MOSS-Transcribe-Diarize、Niagara ASR<br>OWSM、OWSM-CTC、SAMSONE、VibeVoice-ASR-BitNet、VibeVoice ASR Streaming<br>Ming 3.0 Audio Tiny、Whistle ASR、LFM3-Audio 2B、Underdog Bark 3.0（Standard / Plus / Pro）、Music Flamingo 2601 |
-| 音乐与音效 | ACE-Step 1.5、Stable Audio 3（Small Music / Small SFX / Medium）、HeartMuLa 3B、MiniMax-H3、MiniMax Music 3<br>ControlFoley、MiDashengLM-Gen、YuE2、Magenta RealTime 2（Small / Base） |
+| 语音合成与声音设计 | OmniVoice、Pocket TTS、DotTTS（SOAR / MeanFlow / Edit）、NeuTTS 2E、Qwen3-TTS（0.6B / 1.7B）<br>MioTTS 1.7B、VoxCPM2、VibeVoice 1.5B、IndexTTS2 / IndexTTS2.5、Irodori-TTS（v4.1 MeanFlow / v4 / v3）<br>MOSS-TTS-Local v1.5、MOSS-TTS-Nano 100M、Supertonic 3、Higgs Audio v3 TTS 4B、Fish Audio S2 Pro<br>GLM-TTS、Llama-OuteTTS 1.0 1B、VieNeu-TTS v3 Turbo、Inflect Micro v2、DramaBox<br>Confucius4-TTS、Habibi / F5-TTS、MagpieTTS Multilingual 357M、Chatterbox、MOSS-VoiceGenerator<br>Audio8 TTS Preview 0.6B、AuK、BreezeTTS 2、Chatterbox Turbo、CosyVoice3<br>Echo-TTS、FireRedTTS3、KittenTTS Mini 0.8、Kitten TTS 2、Kokoro 82M<br>KugelAudio-0-Open、Maya1、MiraTTS、MOSS-TTS-v1.5、MOSS-TTSD<br>Piper TTS、sanoTTS Nano、Soprano、Sopro V2 Turbo、VoxCPM1、ZipVoice<br>Fish Audio Drama 3 / Drama3-small、Ming 3.0 TTS 0.5B、Ming 3.0 Audio Tiny、XTTS v2、Voxtral 4B TTS<br>Plapre 3、LFM2.5-Audio（英语 / 日语）、LFM3-Audio 2B、Gradium Phonon 31M、FireRedAudio<br>GigaEdge TTS、kale-tts-1（Nano / Tiny）、M5-TTS 50M、PocketTTS Small（18M / 7M）、Reverb-TTS、VoxMel 0.6B<br>ZONOS2、ZONOS3-Mini、tiny-voca |
+| 语音识别与音频理解 | Qwen3-ASR（0.6B / 1.7B）、Citrinet ASR、Nemotron 3.5 ASR 0.6B、Higgs Audio v3 STT、Hviske（v5.3 / v6）<br>VibeVoice ASR、Voxtral Mini 4B Realtime、Fun-ASR-Nano 2512、Parakeet-TDT 0.6B v3、Kroko Community ASR<br>SenseVoice-Small、Audio8-ASR-0.1B、Audio Flamingo 3 / Next、Canary 180M Flash、Cohere Transcribe<br>Confucius4-R2T2、CrisperWhisper 2.0、FireRedAudio、GigaAM ASR、Granite Speech 5.0 470M TurboCTC<br>Index-Echo-S2TT、LFM2.5-Audio（英语 / 日语）、Moonshine Streaming ASR、MOSS-Transcribe-Diarize、Niagara ASR<br>OWSM、OWSM-CTC、SAMSONE、VibeVoice-ASR-BitNet、VibeVoice ASR Streaming<br>Ming 3.0 Audio Tiny、Whistle ASR、LFM3-Audio 2B、Underdog Bark 3.0（Standard / Plus / Pro）、Music Flamingo 2601<br>Edda ASR、Fluid Speech Pro（含 Clean）、Granite Speech 5.0 2B、Haas-ja、Phonon-2、NeMo Conformer-CTC Small<br>Nemotron 3.5 Transcribe 30B、LFM D1-Omni 2B |
+| 音乐与音效 | ACE-Step 1.5、Stable Audio 3（Small Music / Small SFX / Medium）、HeartMuLa 3B、MiniMax-H3、MiniMax Music 3<br>ControlFoley、MiDashengLM-Gen、YuE2、Magenta RealTime 2（Small / Base）<br>MuLaCover、MOSS-SoundEffect v2、Foundation-1、SoulX-Singer（SVS 歌声合成） |
 | 语音对话 | PersonaPlex、Ming 3.0 Audio Tiny、LFM3-Audio 2B |
 | 声音设计 | Qwen3-TTS 1.7B VoiceDesign、Irodori-TTS（v4.1 Small MeanFlow / v4 Small / 600M v3）、MOSS-VoiceGenerator<br>BreezeTTS 2、FireRedAudio、FireRedTTS3、Ming 3.0 TTS 0.5B |
 | 语音编辑 | DotTTS Edit、AuK、FireRedAudio、Vevo2 |
-| 声音转换与音频编码 | Chatterbox、MeanVC2、Vevo2（语音 / 歌声）、Seed-VC（语音 / 歌声）、RVC、MioCodec<br>Tone Color VC |
+| 声音转换与音频编码 | Chatterbox、MeanVC2、Vevo2（语音 / 歌声）、Seed-VC（语音 / 歌声）、RVC、MioCodec<br>Tone Color VC、SoulX-Singer（SVC 歌声转换） |
 | 音轨分离 | HTDemucs、BS-RoFormer、Mel-Band RoFormer、HTDemucs 六轨版、SAM Audio、MossFormer2、TF-GridNet |
-| 音频增强与修复 | Apollo、AudioSR、RNNoise、DeepFilterNet2、ZipEnhancer、GTCRN（Streaming / DNS3 / VCTK）、FlashSR、RE-USE、Sidon v0.1<br>UniverSR |
+| 音频增强与修复 | Apollo、AudioSR、RNNoise、DeepFilterNet2、ZipEnhancer、GTCRN（Streaming / DNS3 / VCTK）、FlashSR、RE-USE、Sidon v0.1<br>UniverSR、Real-time RE-USE（因果实时增强）、Voice Isolator v1（实时 / 离线人声隔离） |
 | 语音检测与对话结束判断 | Silero VAD、MarbleNet VAD、PulseVAD、FireRed VAD / Stream-VAD、Earshot VAD、Smart Turn v3.2 |
 | 声音分类 | AST AudioSet、CED（Base / Mini / Small / Tiny） |
 | 唤醒词检测 | microWakeWord、OpenWakeWord、Sherpa Zipformer KWS（中文 / 英文） |
 | 说话人分离 | Sortformer Diarization 4spk、Nemotron 3 Diarization、Sortformer Diarization v2.1 |
 | 字幕与文本对齐 | Qwen3 Forced Aligner、MMS-300M Forced Aligner、CrisperWhisper 2.0 |
-| 音乐转谱 | MuScriptor Small、SheetSage2 |
+| 音乐转谱 | MuScriptor Small、SheetSage2、Dettato（多乐器）、ROSVOT（歌声） |
 
-在 **模型中心** 选择并下载模型。声音分类和唤醒词检测位于 **音频工具**。MiraTTS、Sortformer Diarization v2.1 和 Underdog Bark 3.0 的权重需要手动安装；Underdog Bark 使用转换后的 GGUF。Earshot VAD 和 VibeVoice-ASR-BitNet 使用 CPU，其他模型的后端支持以具体模型为准。LFM3-Audio 支持离线识别、流式合成和语音回复，语音回复在问题输入结束后开始。
+在 **模型中心** 选择并下载模型。声音分类和唤醒词检测位于 **音频工具**。MiraTTS、Sortformer Diarization v2.1、Underdog Bark 3.0、NeMo Conformer-CTC Small 和 Foundation-1 的权重需要手动安装；Underdog Bark、NeMo Conformer-CTC 和 Foundation-1 使用转换后的 GGUF。Earshot VAD 和 VibeVoice-ASR-BitNet 使用 CPU，其他模型的后端支持以具体模型为准。LFM3-Audio 支持离线识别、流式合成和语音回复，语音回复在问题输入结束后开始。Nemotron 3.5 Transcribe 30B 可开启专家磁盘卸载，在 8 GB 显存设备上运行。
 
 ## 致谢
 

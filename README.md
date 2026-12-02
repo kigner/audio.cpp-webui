@@ -185,41 +185,48 @@ Replace `cpu` in the last line if you built a CUDA or Vulkan backend. Open the w
 
 ## Model support
 
-Aixora Audio 0.7.6 includes **133 model families and 197 model entries** in Model center, with **13 entries added since 0.7.5**. Entries distinguish model variants and tasks; a family can appear in more than one category. Select a model in the interface to see its languages, reference inputs and parameters.
+Aixora Audio includes **158 model families and 227 model entries** in Model center, with **30 entries added in this round** after merging upstream audio.cpp v0.9.4–v0.9.7. Entries distinguish model variants and tasks; a family can appear in more than one category. Select a model in the interface to see its languages, reference inputs and parameters.
 
-### New and expanded models in 0.7.6
+### New and expanded models in this round (upstream v0.9.4–v0.9.7 merge)
 
 | Model / variants | Functions | Availability and usage |
 |---|---|---|
-| LFM3-Audio 2B | Multilingual speech recognition, speech synthesis and spoken chat; used by Live translation | Model center; offline recognition, 24 kHz streaming speech with 38 built-in voices; spoken replies start after the question ends |
-| Gradium Phonon 31M English | English streaming speech synthesis | Model center; bundled default voice or voice embeddings; reference-audio cloning is unavailable |
-| Magenta RealTime 2 Small / Base | 48 kHz stereo instrumental music with streaming playback | Model center; style prompts, reference audio and optional piano-roll conditioning |
-| Earshot VAD | Speech-segment detection with adjustable thresholds, silence and padding | Bundled weights; runs on CPU |
-| Music Flamingo 2601 | Music understanding: instruments, rhythm, style and mood | Model center; enter a question or instruction to receive a text answer |
-| Irodori-TTS v4.1 Small MeanFlow | Japanese speech synthesis and voice design | Model center; separate synthesis and voice-design entries share the same package |
-| Underdog Bark 3.0 Standard / Plus / Pro | English offline and buffered-streaming speech recognition | Manual installation of converted GGUF weights; no one-click download |
+| Nemotron 3.5 Transcribe 30B | 30B MoE transcription with speaker diarization, instructions and timestamps | Model center; experts can offload to disk/memory, running below 7 GB VRAM |
+| M5-TTS 50M | Clone synthesis in Mandarin, Cantonese, Sichuanese, English, German, French, Japanese and Korean | Model center; 24 kHz streaming output; a customvoice preset package is also available |
+| ZONOS2 / ZONOS3-Mini | Nine-language cloning synthesis (incl. zh/ja/en/ko) via speaker embeddings | Model center; 44.1 kHz streaming output; the ZONOS2 Q8 package is about 8.8 GB |
+| Reverb-TTS / VoxMel 0.6B | Seven-language zero-shot cloning / zh-en synthesis and cloning | Model center |
+| GigaEdge TTS, kale-tts-1 (Nano / Tiny), PocketTTS Small (18M / 7M), tiny-voca | Lightweight Russian and English synthesis | Model center; GigaEdge and PocketTTS Small stream at 24 kHz |
+| Edda ASR, Fluid Speech Pro (incl. Clean), Granite Speech 5.0 2B, Haas-ja, Phonon-2 | Danish, 25 European languages, en/fr/de/es/pt/ja, Japanese and English (hotwords) recognition | Model center |
+| LFM D1-Omni 2B | Speech understanding: answer typed questions about audio, classification scoring | Model center |
+| SoulX-Singer (SVS / SVC) | Reference-voiced singing synthesis and singing voice conversion; zh/en/yue | Model center; SVS needs upstream-format phoneme/note metadata |
+| MuLaCover / MOSS-SoundEffect v2 / Foundation-1 | Cover songs from reference audio / text-to-SFX / instrument and loop generation | First two in Model center; Foundation-1 needs manual weight conversion |
+| Dettato / ROSVOT | Multi-instrument and vocal audio-to-MIDI transcription | Model center |
+| Real-time RE-USE / Voice Isolator v1 (Realtime / Offline) | Causal real-time speech enhancement and 48 kHz voice isolation | Model center |
+| IndexTTS2 segment streaming | zh/en clone synthesis gains streaming output | Available to installed users; 22,050 Hz segment-level streaming |
+
+The previous round (0.7.6) — LFM3-Audio 2B, Gradium Phonon, Magenta RealTime 2, Earshot VAD, Music Flamingo, Irodori-TTS v4.1 and Underdog Bark 3.0 — is fully listed in the task table below.
 
 ### Models by task
 
 | Category | Supported models |
 |---|---|
-| Speech synthesis and voice design | OmniVoice, Pocket TTS, DotTTS (SOAR / MeanFlow / Edit), NeuTTS 2E, Qwen3-TTS (0.6B / 1.7B)<br>MioTTS 1.7B, VoxCPM2, VibeVoice 1.5B, IndexTTS2 / IndexTTS2.5, Irodori-TTS (v4.1 MeanFlow / v4 / v3)<br>MOSS-TTS-Local v1.5, MOSS-TTS-Nano 100M, Supertonic 3, Higgs Audio v3 TTS 4B, Fish Audio S2 Pro<br>GLM-TTS, Llama-OuteTTS 1.0 1B, VieNeu-TTS v3 Turbo, Inflect Micro v2, DramaBox<br>Confucius4-TTS, Habibi / F5-TTS, MagpieTTS Multilingual 357M, Chatterbox, MOSS-VoiceGenerator<br>Audio8 TTS Preview 0.6B, AuK, BreezeTTS 2, Chatterbox Turbo, CosyVoice3<br>Echo-TTS, FireRedTTS3, KittenTTS Mini 0.8, Kitten TTS 2, Kokoro 82M<br>KugelAudio-0-Open, Maya1, MiraTTS, MOSS-TTS-v1.5, MOSS-TTSD<br>Piper TTS, sanoTTS Nano, Soprano, Sopro V2 Turbo, VoxCPM1, ZipVoice<br>Fish Audio Drama 3 / Drama3-small, Ming 3.0 TTS 0.5B, Ming 3.0 Audio Tiny, XTTS v2, Voxtral 4B TTS<br>Plapre 3, LFM2.5-Audio (English / Japanese), LFM3-Audio 2B, Gradium Phonon 31M, FireRedAudio |
-| Speech recognition and audio understanding | Qwen3-ASR (0.6B / 1.7B), Citrinet ASR, Nemotron 3.5 ASR 0.6B, Higgs Audio v3 STT, Hviske (v5.3 / v6)<br>VibeVoice ASR, Voxtral Mini 4B Realtime, Fun-ASR-Nano 2512, Parakeet-TDT 0.6B v3, Kroko Community ASR<br>SenseVoice-Small, Audio8-ASR-0.1B, Audio Flamingo 3 / Next, Canary 180M Flash, Cohere Transcribe<br>Confucius4-R2T2, CrisperWhisper 2.0, FireRedAudio, GigaAM ASR, Granite Speech 5.0 470M TurboCTC<br>Index-Echo-S2TT, LFM2.5-Audio (English / Japanese), Moonshine Streaming ASR, MOSS-Transcribe-Diarize, Niagara ASR<br>OWSM, OWSM-CTC, SAMSONE, VibeVoice-ASR-BitNet, VibeVoice ASR Streaming<br>Ming 3.0 Audio Tiny, Whistle ASR, LFM3-Audio 2B, Underdog Bark 3.0 (Standard / Plus / Pro), Music Flamingo 2601 |
-| Music and sound effects | ACE-Step 1.5, Stable Audio 3 (Small Music / Small SFX / Medium), HeartMuLa 3B, MiniMax-H3, MiniMax Music 3<br>ControlFoley, MiDashengLM-Gen, YuE2, Magenta RealTime 2 (Small / Base) |
+| Speech synthesis and voice design | OmniVoice, Pocket TTS, DotTTS (SOAR / MeanFlow / Edit), NeuTTS 2E, Qwen3-TTS (0.6B / 1.7B)<br>MioTTS 1.7B, VoxCPM2, VibeVoice 1.5B, IndexTTS2 / IndexTTS2.5, Irodori-TTS (v4.1 MeanFlow / v4 / v3)<br>MOSS-TTS-Local v1.5, MOSS-TTS-Nano 100M, Supertonic 3, Higgs Audio v3 TTS 4B, Fish Audio S2 Pro<br>GLM-TTS, Llama-OuteTTS 1.0 1B, VieNeu-TTS v3 Turbo, Inflect Micro v2, DramaBox<br>Confucius4-TTS, Habibi / F5-TTS, MagpieTTS Multilingual 357M, Chatterbox, MOSS-VoiceGenerator<br>Audio8 TTS Preview 0.6B, AuK, BreezeTTS 2, Chatterbox Turbo, CosyVoice3<br>Echo-TTS, FireRedTTS3, KittenTTS Mini 0.8, Kitten TTS 2, Kokoro 82M<br>KugelAudio-0-Open, Maya1, MiraTTS, MOSS-TTS-v1.5, MOSS-TTSD<br>Piper TTS, sanoTTS Nano, Soprano, Sopro V2 Turbo, VoxCPM1, ZipVoice<br>Fish Audio Drama 3 / Drama3-small, Ming 3.0 TTS 0.5B, Ming 3.0 Audio Tiny, XTTS v2, Voxtral 4B TTS<br>Plapre 3, LFM2.5-Audio (English / Japanese), LFM3-Audio 2B, Gradium Phonon 31M, FireRedAudio<br>GigaEdge TTS, kale-tts-1 (Nano / Tiny), M5-TTS 50M, PocketTTS Small (18M / 7M), Reverb-TTS, VoxMel 0.6B<br>ZONOS2, ZONOS3-Mini, tiny-voca |
+| Speech recognition and audio understanding | Qwen3-ASR (0.6B / 1.7B), Citrinet ASR, Nemotron 3.5 ASR 0.6B, Higgs Audio v3 STT, Hviske (v5.3 / v6)<br>VibeVoice ASR, Voxtral Mini 4B Realtime, Fun-ASR-Nano 2512, Parakeet-TDT 0.6B v3, Kroko Community ASR<br>SenseVoice-Small, Audio8-ASR-0.1B, Audio Flamingo 3 / Next, Canary 180M Flash, Cohere Transcribe<br>Confucius4-R2T2, CrisperWhisper 2.0, FireRedAudio, GigaAM ASR, Granite Speech 5.0 470M TurboCTC<br>Index-Echo-S2TT, LFM2.5-Audio (English / Japanese), Moonshine Streaming ASR, MOSS-Transcribe-Diarize, Niagara ASR<br>OWSM, OWSM-CTC, SAMSONE, VibeVoice-ASR-BitNet, VibeVoice ASR Streaming<br>Ming 3.0 Audio Tiny, Whistle ASR, LFM3-Audio 2B, Underdog Bark 3.0 (Standard / Plus / Pro), Music Flamingo 2601<br>Edda ASR, Fluid Speech Pro (incl. Clean), Granite Speech 5.0 2B, Haas-ja, Phonon-2, NeMo Conformer-CTC Small<br>Nemotron 3.5 Transcribe 30B, LFM D1-Omni 2B |
+| Music and sound effects | ACE-Step 1.5, Stable Audio 3 (Small Music / Small SFX / Medium), HeartMuLa 3B, MiniMax-H3, MiniMax Music 3<br>ControlFoley, MiDashengLM-Gen, YuE2, Magenta RealTime 2 (Small / Base)<br>MuLaCover, MOSS-SoundEffect v2, Foundation-1, SoulX-Singer (SVS singing synthesis) |
 | Speech conversation | PersonaPlex, Ming 3.0 Audio Tiny, LFM3-Audio 2B |
 | Voice design | Qwen3-TTS 1.7B VoiceDesign, Irodori-TTS (v4.1 Small MeanFlow / v4 Small / 600M v3), MOSS-VoiceGenerator<br>BreezeTTS 2, FireRedAudio, FireRedTTS3, Ming 3.0 TTS 0.5B |
 | Speech editing | DotTTS Edit, AuK, FireRedAudio, Vevo2 |
-| Voice conversion and audio codecs | Chatterbox, MeanVC2, Vevo2 (speech / singing), Seed-VC (speech / singing), RVC, MioCodec<br>Tone Color VC |
+| Voice conversion and audio codecs | Chatterbox, MeanVC2, Vevo2 (speech / singing), Seed-VC (speech / singing), RVC, MioCodec<br>Tone Color VC, SoulX-Singer (SVC singing conversion) |
 | Source separation | HTDemucs, BS-RoFormer, Mel-Band RoFormer, HTDemucs 6-stem, SAM Audio, MossFormer2, TF-GridNet |
-| Audio enhancement and restoration | Apollo, AudioSR, RNNoise, DeepFilterNet2, ZipEnhancer, GTCRN (Streaming / DNS3 / VCTK), FlashSR, RE-USE, Sidon v0.1<br>UniverSR |
+| Audio enhancement and restoration | Apollo, AudioSR, RNNoise, DeepFilterNet2, ZipEnhancer, GTCRN (Streaming / DNS3 / VCTK), FlashSR, RE-USE, Sidon v0.1<br>UniverSR, Real-time RE-USE (causal enhancement), Voice Isolator v1 (Realtime / Offline) |
 | Voice activity and end-of-turn detection | Silero VAD, MarbleNet VAD, PulseVAD, FireRed VAD / Stream-VAD, Earshot VAD, Smart Turn v3.2 |
 | Sound classification | AST AudioSet, CED (Base / Mini / Small / Tiny) |
 | Wake-word detection | microWakeWord, OpenWakeWord, Sherpa Zipformer KWS (Chinese / English) |
 | Speaker diarization | Sortformer Diarization 4spk, Nemotron 3 Diarization, Sortformer Diarization v2.1 |
 | Subtitle and text alignment | Qwen3 Forced Aligner, MMS-300M Forced Aligner, CrisperWhisper 2.0 |
-| Music transcription | MuScriptor Small, SheetSage2 |
+| Music transcription | MuScriptor Small, SheetSage2, Dettato (multi-instrument), ROSVOT (vocals) |
 
-Download models from **Model center**. Sound classification and wake-word detection are under **Audio tools**. MiraTTS, Sortformer Diarization v2.1 and Underdog Bark 3.0 require manual weight installation. Underdog Bark requires a converted GGUF. Earshot VAD and VibeVoice-ASR-BitNet use CPU; backend support varies by model. LFM3-Audio supports offline recognition and streaming speech synthesis or spoken replies; spoken replies begin after the input ends.
+Download models from **Model center**. Sound classification and wake-word detection are under **Audio tools**. MiraTTS, Sortformer Diarization v2.1, Underdog Bark 3.0, NeMo Conformer-CTC Small and Foundation-1 require manual weight installation; Underdog Bark, NeMo Conformer-CTC and Foundation-1 use converted GGUFs. Earshot VAD and VibeVoice-ASR-BitNet use CPU; backend support varies by model. LFM3-Audio supports offline recognition and streaming speech synthesis or spoken replies; spoken replies begin after the input ends. Nemotron 3.5 Transcribe 30B can offload experts to disk and run on 8 GB VRAM devices.
 
 ## Acknowledgments
 
