@@ -230,6 +230,14 @@
         "default": "mixed"
       },
       {
+        "name": "activation_type",
+        "type": "enum",
+        "description": "Talker and code-predictor activation rounding: f32 preserves the default path; bf16 rounds at reference BF16 operation boundaries, including text projection. Independent of weight storage and perf_mode; changes generated audio and does not guarantee identical PyTorch tokens.",
+        "values": ["f32", "bf16"],
+        "required": false,
+        "default": "f32"
+      },
+      {
         "name": "packed_projections",
         "type": "bool",
         "description": "Pack QKV and gate/up projections in the talker and code predictor without changing weight dtype; default false, true with cuda_perf. Explicit values override the preset.",
@@ -533,6 +541,61 @@
       "download": {
         "kind": "huggingface_snapshot",
         "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+      }
+    },
+    {
+      "id": "qwen3_tts_0_6b_customvoice_q8_0",
+      "display_name": "Qwen3 TTS 12Hz 0.6B CustomVoice Q8_0 GGUF",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF",
+      "files": [
+        "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF/qwen3-tts-12hz-0.6b-customvoice-q8_0.gguf"
+      ],
+      "strip_prefix": "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF",
+      "download": {
+        "kind": "huggingface_snapshot",
+        "repo": "estebanstifli/audio.cpp-gguf",
+        "revision": "main",
+        "gated": false
+      }
+    },
+    {
+      "id": "qwen3_tts_0_6b_customvoice_bf16",
+      "display_name": "Qwen3 TTS 12Hz 0.6B CustomVoice BF16 GGUF",
+      "format": "gguf",
+      "precision": "bf16",
+      "target_directory": "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF",
+      "files": [
+        "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF/qwen3-tts-12hz-0.6b-customvoice-bf16.gguf"
+      ],
+      "strip_prefix": "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF",
+      "download": {
+        "kind": "huggingface_snapshot",
+        "repo": "estebanstifli/audio.cpp-gguf",
+        "revision": "main",
+        "gated": false
+      }
+    },
+    {
+      "id": "qwen3_tts_0_6b_customvoice_safetensors",
+      "display_name": "Qwen3 TTS 12Hz 0.6B CustomVoice Safetensors",
+      "format": "safetensors",
+      "precision": "native",
+      "target_directory": "Qwen3-TTS-12Hz-0.6B-CustomVoice",
+      "files": [
+        "config.json",
+        "generation_config.json",
+        "model.safetensors",
+        "speech_tokenizer/config.json",
+        "speech_tokenizer/model.safetensors",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt"
+      ],
+      "download": {
+        "kind": "huggingface_snapshot",
+        "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
       }
     },
     {

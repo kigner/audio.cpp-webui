@@ -455,7 +455,7 @@ NormalizedReferenceAudio normalize_reference_audio(
     }
     NormalizedReferenceAudio normalized = {};
     normalized.reference_rms = engine::audio::root_mean_square_or_throw(mono);
-    if (normalized.reference_rms > 0.0F && normalized.reference_rms < kTargetReferenceRms) {
+    if (options.normalize_rms && normalized.reference_rms > 0.0F && normalized.reference_rms < kTargetReferenceRms) {
         const float scale = kTargetReferenceRms / normalized.reference_rms;
         for (float & sample : mono) {
             sample *= scale;
@@ -1967,7 +1967,7 @@ struct HiggsAudioV2EncoderGraph {
             }).build(ctx, embedded, quantizer.project_out);
             auto quantized_bct = transpose_btc_to_bct(ctx, quantized);
             residual_bct = core::wrap_tensor(
-                ggml_sub(ctx.ggml, residual_bct.tensor, quantized_bct.tensor),
+                ggml_sub(ctx.ggml, ensure_contiguous(ctx, residual_bct).tensor, quantized_bct.tensor),
                 residual_bct.shape,
                 GGML_TYPE_F32);
         }

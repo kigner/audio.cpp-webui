@@ -8,6 +8,14 @@ namespace engine::models::pocket_tts {
 
 struct PocketTTSAssets;
 struct PocketTTSHostWeights;
+struct PocketTTSModelConfig;
+enum class PromptPunctuation;
+
+// The reference's prepare_text_prompt under the model's text settings: the prompt the tokenizer sees.
+std::string prepare_prompt_text(
+    const PocketTTSModelConfig & config,
+    std::string text,
+    PromptPunctuation punctuation);
 
 struct TextConditionerConfig {
     int64_t hidden_size = 1024;
@@ -36,6 +44,10 @@ public:
         const PocketTTSAssets & manifest,
         const std::string & text,
         int64_t max_tokens) const;
+
+    // The text after the config's replace_characters step (the first step of the reference
+    // prepare_text_prompt), or `text` unchanged when the config has no table.
+    std::string apply_replace_characters(const PocketTTSAssets & manifest, const std::string & text) const;
 
 private:
     TextConditionerConfig config_;

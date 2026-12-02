@@ -526,7 +526,28 @@ LABELS.update({'audio_tokenizer_codebook_weight_type': '音频码本权重格式
  'smoothing_factor': '平滑程度',
  'start_delay_ms': '开始确认时长（毫秒）',
  'ultimate_clone': '增强声音克隆',
- 'use_mapper': '映射音乐风格空间'})
+ 'use_mapper': '映射音乐风格空间',
+ # 上游 v0.9.4–v0.9.7 合并新增的规格选项
+ 'packed_cfg': '打包无引导序列',
+ 'activation_type': '激活值精度',
+ 'vc_reference_cache_slots': '变声参考缓存槽数',
+ 'reference_audio': '参考音频路径',
+ 'trim_chunk_overlap': '裁剪分块重叠文本',
+ 'reference_cache_dir': '参考音色缓存目录',
+ 'endpoint_silence_ms': '断句静音时长（毫秒）',
+ 'phoneme_rules': '音素替换规则',
+ 'skip_empty_chunks': '跳过空文本块',
+ 'nar_window_frames': 'NAR 窗口长度（帧）',
+ 'nar_overlap_frames': 'NAR 窗口重叠（帧）',
+ 'nar_prefix_cache': 'NAR 前缀缓存',
+ 'compact_kv': '紧凑 KV 缓存',
+ 'device_scoring': '设备端择优解码',
+ 'offline_batch_size': '离线批解码块数',
+ 'head': '输出文本头',
+ 'future_context_ms': '流式前瞻上下文（毫秒）',
+ 'reuse_prefill': '复用提示预填充',
+ 'reuse_reference_prefill': '复用参考前缀预填充',
+ 'prefill_cache_dir': '预填充缓存目录'})
 
 
 def option_label(name):
@@ -570,6 +591,26 @@ HELP = {
     'instruction': '描述声音风格或表达方式。',
     'duration_sec': '目标时长，单位为秒；AuK 无参考音频时必须设置正数。',
     'stitch_decode': '将各文本段的语音标记合并后一次解码；显存占用会随整段音频时长增加。',
+    'packed_cfg': '为无引导（unconditional）序列只分配目标帧并打包批请求；关闭后恢复补零的旧路径。',
+    'activation_type': 'Talker 与码本预测器的激活值舍入方式；bf16 在参考 BF16 运算边界舍入。',
+    'vc_reference_cache_slots': '缓存声音转换目标参考的数量；0 表示禁用复用。',
+    'reference_audio': '用于音色/风格条件的 WAV 路径，与源音频独立；填写的是服务器上的文件路径。',
+    'trim_chunk_overlap': '在分块重叠边界按保留的对齐词裁剪带标点文本；需同时开启时间戳与标点保留。',
+    'reference_cache_dir': '跨重启保存已编码参考说话人的目录，按输入哈希命名；留空仅使用内存缓存。',
+    'endpoint_silence_ms': '流式识别检测到该时长静音后结束当前段，并解码剩余音频。',
+    'phoneme_rules': '可选 JSON 数组 {pattern, replacement}，按顺序对生成的英文音素做正则替换；默认无规则。',
+    'skip_empty_chunks': '跳过未产生音频即输出 EOS 的文本块（与上游行为一致）；全部为空时请求失败。',
+    'nar_window_frames': 'NAR 最长分块帧数，注意力开销随块长平方增长；0 表示使用上下文允许的最大块。',
+    'nar_overlap_frames': '相邻 NAR 窗口共享并在潜空间交叉淡化的帧数，必须小于窗口长度。',
+    'nar_prefix_cache': '只计算一次提示词的 AR 状态，并在每个 NAR 块中复用。',
+    'compact_kv': '按预期阶段长度分配 AR KV 并按需补充，而非固定 5120 个 token。',
+    'device_scoring': '贪心解码（class_temperature=0）时在后端为每步打分并只回读最优 token；开启省显存模式时忽略。',
+    'offline_batch_size': '离线模式下同时解码的独立分块数；默认 1，cuda_perf 下为 2。不改变分块边界或流式调度。',
+    'head': 'Zapformer 双头权重的输出选择：e2e 输出标点与大小写，raw 输出规范化小写文本；单头 v3 与多语种权重忽略此项。',
+    'future_context_ms': 'Zapformer 流式会话中每个编码器块的未来上下文毫秒数（160、320 或 640）；数值越低响应越快。',
+    'reuse_prefill': '在专家常驻的离线会话中，复用最近一次完整分词提示及其预填充状态。',
+    'reuse_reference_prefill': '单独预填充参考前缀并在专家常驻的离线会话中复用其状态；相对整体预填充会改变采样输出。',
+    'prefill_cache_dir': '参考前缀快照的可选缓存根目录，需开启复用参考前缀预填充；留空不持久化。',
 }
 
 

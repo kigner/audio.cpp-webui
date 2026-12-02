@@ -47,7 +47,8 @@ class TtsControlsTests(unittest.TestCase):
         return self.post.call_args.kwargs['json']
 
     def test_builtin_voice_catalog_and_language_map(self):
-        for ident, count, default in [('kitten-tts', 16, 'Leo'), ('kokoro-tts', 54, 'af_heart')]:
+        # 上游 v0.9.x 扩充了 kitten_tts 规格的内置音色（16 -> 280，多语种），默认音色不变。
+        for ident, count, default in [('kitten-tts', 280, 'Leo'), ('kokoro-tts', 54, 'af_heart')]:
             detail = self.detail(ident)
             voice = next(p for p in detail['parameters'] if p['name'] == 'voice_id')
             self.assertEqual(len(voice['choices']), count)

@@ -1,4 +1,7 @@
 #include "engine/community_models/parakeet_tdt/assets.h"
+#include "engine/community_models/parakeet_tdt/frame_cleaner.h"
+#include "engine/community_models/parakeet_tdt/routing.h"
+#include "engine/community_models/parakeet_tdt/session.h"
 #include "engine/community_models/parakeet_tdt/word_timestamps.h"
 #include "engine/framework/io/safetensors.h"
 #include "engine/framework/model_spec/package.h"
@@ -41,6 +44,29 @@ void test_config(const std::filesystem::path & root) {
     auto base = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
     engine::test::require(base->config.variant.empty(), "stock variant unchanged");
     engine::test::require_eq(base->config.word_timestamp_mode, std::string("default"), "stock timestamp policy unchanged");
+    engine::test::require(base->config.encoder.scale_input, "scale_input defaults to true");
+    engine::test::require(base->config.encoder.subsampling_scale_mode ==
+        engine::community_models::parakeet_tdt::ParakeetSubsamplingScaleMode::Legacy, "unmarked package retains legacy scaling");
+    write(root / "config.json", config(",\"scale_input\":false"));
+    auto legacy = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
+    engine::test::require(legacy->config.encoder.subsampling_scale_mode ==
+        engine::community_models::parakeet_tdt::ParakeetSubsamplingScaleMode::Legacy && legacy->config.encoder.scale_input,
+        "unmarked package ignores upstream scale_input=false");
+    write(root / "config.json", config(",\"subsampling_scale_mode\":\"legacy\",\"scale_input\":false"));
+    legacy = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
+    engine::test::require(legacy->config.encoder.subsampling_scale_mode ==
+        engine::community_models::parakeet_tdt::ParakeetSubsamplingScaleMode::Legacy, "explicit legacy mode");
+    write(root / "config.json", config(",\"subsampling_scale_mode\":\"config\",\"scale_input\":false"));
+    auto nofold = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
+    engine::test::require(nofold->config.encoder.subsampling_scale_mode ==
+        engine::community_models::parakeet_tdt::ParakeetSubsamplingScaleMode::FromConfig && !nofold->config.encoder.scale_input,
+        "marked package honours scale_input=false");
+    write(root / "config.json", config(",\"subsampling_scale_mode\":\"config\",\"scale_input\":true"));
+    auto fold = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
+    engine::test::require(fold->config.encoder.scale_input, "marked package honours scale_input=true");
+    write(root / "config.json", config(",\"subsampling_scale_mode\":\"config\""));
+    fold = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
+    engine::test::require(fold->config.encoder.scale_input, "marked package defaults scale_input to true");
     write(root / "config.json", config("", ",\"word_timestamp_mode\":\"token_duration\",\"audiocpp_punctuation_token_ids\":[1,0]"));
     auto timed = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
     engine::test::require(timed->config.variant.empty(), "timestamp policy does not select Phonon");
@@ -49,9 +75,20 @@ void test_config(const std::filesystem::path & root) {
     write(root / "config.json", config("", ",\"variant\":\"phonon2\""));
     auto phonon = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
     engine::test::require_eq(phonon->config.variant, std::string("phonon2"), "explicit Phonon variant");
+    using namespace engine::community_models::parakeet_tdt;
+    engine::test::require(phonon->impl == &kParakeetImplementation,
+                         "variant metadata does not select an implementation");
+    auto explicit_phonon = load_parakeet_assets(root, "phonon2_asr");
+    engine::test::require(explicit_phonon->impl == &kPhononImplementation,
+                         "Phonon family selects its registered implementation");
     engine::test::require_eq(phonon->config.word_timestamp_mode, std::string("default"), "variant does not override timestamp policy");
     write(root / "config.json", config("", ",\"variant\":\"underdog_bark3_pro\""));
     auto bark = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
+    engine::test::require(bark->impl == &kParakeetImplementation,
+                         "Bark variant metadata does not override the family");
+    auto explicit_bark = load_parakeet_assets(root, "underdog_bark3");
+    engine::test::require(explicit_bark->impl == &kBarkImplementation,
+                         "Bark family selects its registered implementation");
     engine::test::require_eq(bark->config.variant, std::string("underdog_bark3_pro"), "explicit Bark variant");
     engine::test::require_eq(bark->config.word_timestamp_mode, std::string("default"), "Bark retains standard TDT timing policy");
     write(root / "config.json", config("", ",\"variant\":\"underdog_bark3_plus\""));
@@ -62,7 +99,10 @@ void test_config(const std::filesystem::path & root) {
     auto standard = engine::community_models::parakeet_tdt::load_parakeet_assets(root);
     engine::test::require_eq(standard->config.variant, std::string("underdog_bark3_standard"), "explicit standard Bark variant");
     engine::test::require_eq(standard->config.word_timestamp_mode, std::string("default"), "standard Bark retains TDT timing policy");
-    for (const auto & bad : {config("", ",\"word_timestamp_mode\":\"token_duration\""),
+    for (const auto & bad : {config(",\"subsampling_scale_mode\":\"unknown\""),
+                            config(",\"subsampling_scale_mode\":1"),
+                            config(",\"subsampling_scale_mode\":\"config\",\"scale_input\":\"false\""),
+                            config("", ",\"word_timestamp_mode\":\"token_duration\""),
                             config("", ",\"word_timestamp_mode\":\"rounded\""),
                             config("", ",\"audiocpp_punctuation_token_ids\":[3]"),
                             config("", ",\"audiocpp_punctuation_token_ids\":[0.5]"),
@@ -90,6 +130,31 @@ void test_token_duration_timestamps() {
     engine::test::require_eq(words[1].span.end_sample, int64_t(10), "last word clamped to actual audio length");
     engine::test::require(token_duration_word_timestamps({{" ", 0, 1, true}}, 10).empty(), "whitespace produces no word");
 }
+void test_fluid_speech() {
+    using namespace engine::community_models::parakeet_tdt;
+    engine::test::require(&implementation_for_family("fluid_speech") == &kFluidSpeechImplementation &&
+                             kFluidSpeechImplementation.load_encoder_input_block == load_frame_cleaner,
+                         "Fluid Speech selects the frame cleaner");
+    engine::test::require(kParakeetImplementation.load_encoder_input_block == nullptr, "stock Parakeet has no input block");
+    engine::test::require_eq(make_fluid_speech_loader()->family(), std::string("fluid_speech"), "Fluid Speech public family");
+    engine::test::require(engine::model_spec::model_contract("fluid_speech").has_value(), "Fluid Speech family contract");
+    const auto parse = [](const std::string & extra) {
+        return parse_frame_cleaner_config(engine::io::json::parse(R"({"encoder_config":{"hidden_size":8)" + extra + "}}"));
+    };
+    const auto config = parse(R"(,"frame_cleaner_dim":8,"frame_cleaner_kernel":15)");
+    engine::test::require(config.dim == 8 && config.kernel == 15, "frame cleaner sizes");
+    for (const auto * bad : {"", R"(,"frame_cleaner_dim":8)", R"(,"frame_cleaner_kernel":15)",
+                             R"(,"frame_cleaner_dim":0,"frame_cleaner_kernel":15)",
+                             R"(,"frame_cleaner_dim":8,"frame_cleaner_kernel":14)"}) {
+        bool threw = false;
+        try {
+            (void)parse(bad);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        engine::test::require(threw, "invalid frame cleaner config rejected");
+    }
+}
 }  // namespace
 
 int main() {
@@ -99,6 +164,26 @@ int main() {
     try {
         test_config(root);
         test_token_duration_timestamps();
+        engine::test::require(
+            &engine::community_models::parakeet_tdt::implementation_for_family("haas_asr") ==
+                &engine::community_models::parakeet_tdt::kHaasImplementation, "Haas selects its registered KDA implementation");
+        engine::test::require_eq(engine::community_models::parakeet_tdt::make_haas_asr_loader()->family(),
+                                std::string("haas_asr"), "Haas public family");
+        engine::test::require(engine::model_spec::model_contract("haas_asr").has_value(), "Haas family contract");
+        test_fluid_speech();
+        const auto phonon_contract = engine::model_spec::model_contract("phonon2_asr");
+        const auto bark_contract = engine::model_spec::model_contract("underdog_bark3");
+        engine::test::require(phonon_contract.has_value() && bark_contract.has_value(), "dedicated family contracts");
+        engine::test::require(phonon_contract->session_option_keys.count("phonon2_asr.matmul_weight_type") == 1,
+                             "Phonon session options use its public family namespace");
+        engine::test::require(bark_contract->session_option_keys.count("underdog_bark3.matmul_weight_type") == 1,
+                             "Bark session options use its public family namespace");
+        engine::test::require(phonon_contract->request_option_keys.count("hotwords") == 1 &&
+                             bark_contract->request_option_keys.count("hotwords") == 1, "registered hotword contracts");
+        engine::test::require_eq(engine::community_models::parakeet_tdt::make_phonon2_asr_loader()->family(),
+                                std::string("phonon2_asr"), "Phonon public family");
+        engine::test::require_eq(engine::community_models::parakeet_tdt::make_underdog_bark3_loader()->family(),
+                                std::string("underdog_bark3"), "Bark public family");
         std::filesystem::remove_all(root);
         std::cout << "PASS: legacy defaults, Phonon and Bark variant policies\n";
         return 0;

@@ -5,8 +5,9 @@
 #include "engine/framework/modules/conv_modules.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/norm_modules.h"
-#include "engine/framework/modules/recurrent_modules.h"
 #include "engine/community_models/parakeet_tdt/assets.h"
+#include "engine/community_models/parakeet_tdt/encoder_input_block.h"
+#include "engine/community_models/parakeet_tdt/predictor.h"
 
 #include <memory>
 #include <vector>
@@ -47,12 +48,13 @@ struct ParakeetFastConformerLayerWeights {
 
 struct ParakeetFastConformerWeights {
     ParakeetSubsamplingWeights subsampling;
+    std::shared_ptr<const EncoderInputBlock> input_block;  // optional, family-specific
     std::vector<ParakeetFastConformerLayerWeights> layers;
 };
 
 struct ParakeetTDTDecoderWeights {
     engine::core::TensorValue embedding;
-    std::vector<engine::modules::LSTMCellWeights> lstm_layers;
+    std::shared_ptr<const Predictor> predictor;
     engine::modules::LinearWeights decoder_projector;
     engine::modules::LinearWeights joint_enc;    // encoder_projector: 1024→640
     engine::modules::LinearWeights joint_head;   // 640→8198

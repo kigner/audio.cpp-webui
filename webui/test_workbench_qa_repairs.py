@@ -28,7 +28,8 @@ class WorkbenchQaRepairMetadataTests(unittest.TestCase):
         native = re.findall(r'\{"([^"\\]+)",\s*"([^"\\]+)"\}', source)
         shipped = json.loads((ROOT / "webui/configs/omnivoice_languages.json").read_text(encoding="utf-8"))
         self.assertEqual(shipped["languages"], [[name, code] for code, name in native])
-        self.assertEqual(len(native), 646)
+        # 上游 v0.9.x 语言表 646 -> 647（新增语言）；omnivoice_languages.json 已同步再生成。
+        self.assertEqual(len(native), 647)
         self.assertEqual(len({code for code, _ in native}), len(native))
         visible = metadata.model_languages({"family": "omnivoice"}, {"languages": ["600+ languages"]}, {}, [])
         self.assertIn(["English", "en"], visible)

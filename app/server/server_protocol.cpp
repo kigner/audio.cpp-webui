@@ -9,11 +9,13 @@
 #include "engine/framework/model_spec/options.h"
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/runtime/errors.h"
+#include "engine/framework/runtime/options.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -52,14 +54,14 @@ std::optional<int> parse_busy_timeout_override(const Value &body) {
 engine::runtime::TaskRequest apply_default_request_options(
     const std::unordered_map<std::string, std::string> &default_options,
     engine::runtime::TaskRequest request) {
-  if (default_options.empty()) {
-    return request;
+  if (!default_options.empty()) {
+    auto options = default_options;
+    for (auto &[key, value] : request.options) {
+      options[key] = std::move(value);
+    }
+    request.options = std::move(options);
   }
-  auto options = default_options;
-  for (auto &[key, value] : request.options) {
-    options[key] = std::move(value);
-  }
-  request.options = std::move(options);
+  engine::runtime::resolve_random_seed(request.options);
   return request;
 }
 
@@ -438,13 +440,26 @@ model_config_from_json(const Value &body,
   model.task = engine::io::json::optional_string(body, "task", model.task);
   model.mode = engine::io::json::optional_string(body, "mode", model.mode);
   model.lazy = lazy;
-  if (body.find("device") != nullptr) {
+  const bool has_device = body.find("device") != nullptr;
+  const auto *device_name = body.find("device_name");
+  if (has_device && device_name != nullptr) {
+    throw engine::runtime::InvalidRequestError(
+        "model " + model.id + " cannot specify both device and device_name");
+  }
+  if (has_device) {
     const int device = engine::io::json::optional_i32(body, "device", 0);
     if (device < 0) {
       throw engine::runtime::InvalidRequestError(
           "device for model " + model.id + " must be >= 0");
     }
     model.device = device;
+  }
+  if (device_name != nullptr) {
+    if (!device_name->is_string() || device_name->as_string().empty()) {
+      throw engine::runtime::InvalidRequestError(
+          "device_name for model " + model.id + " must be a non-empty string");
+    }
+    model.device_name = device_name->as_string();
   }
   if (const auto *value = body.find("model_spec_override")) {
     const auto &selection = value->as_string();
@@ -536,6 +551,10 @@ const char *backend_name(engine::core::BackendType type) {
     return "vulkan";
   case engine::core::BackendType::Metal:
     return "metal";
+  case engine::core::BackendType::WebGPU:
+    return "webgpu";
+  case engine::core::BackendType::Sycl:
+    return "sycl";
   case engine::core::BackendType::BestAvailable:
     return "best";
   }
@@ -602,8 +621,12 @@ void add_option_from_json(std::unordered_map<std::string, std::string> &options,
   }
 }
 
-std::vector<uint8_t>
-encode_pcm16_wav(const engine::runtime::AudioBuffer &audio) {
+namespace {
+
+constexpr size_t kWavHeaderBytes = 44;
+constexpr uint16_t kPcmBits = 16;
+
+void validate_pcm16_audio(const engine::runtime::AudioBuffer &audio) {
   if (audio.sample_rate <= 0) {
     throw std::runtime_error("audio output sample rate must be positive");
   }
@@ -614,74 +637,119 @@ encode_pcm16_wav(const engine::runtime::AudioBuffer &audio) {
     throw std::runtime_error(
         "audio output sample count must be divisible by channel count");
   }
+}
 
-  const uint16_t channels = static_cast<uint16_t>(audio.channels);
-  const uint16_t bits_per_sample = 16;
-  const uint32_t data_bytes =
-      static_cast<uint32_t>(audio.samples.size() * sizeof(int16_t));
-  const uint32_t riff_size = 36 + data_bytes;
-  const uint32_t byte_rate =
-      static_cast<uint32_t>(audio.sample_rate) * channels * bits_per_sample / 8;
-  const uint16_t block_align = channels * bits_per_sample / 8;
+void write_le16(unsigned char *out, uint16_t value) {
+  out[0] = static_cast<unsigned char>(value);
+  out[1] = static_cast<unsigned char>(value >> 8);
+}
 
-  std::vector<uint8_t> out;
-  out.reserve(44 + data_bytes);
-  auto append_bytes = [&](const void *data, size_t size) {
-    const auto *bytes = static_cast<const uint8_t *>(data);
-    out.insert(out.end(), bytes, bytes + size);
-  };
-  auto append_u16 = [&](uint16_t value) {
-    append_bytes(&value, sizeof(value));
-  };
-  auto append_u32 = [&](uint32_t value) {
-    append_bytes(&value, sizeof(value));
-  };
+void write_le32(unsigned char *out, uint32_t value) {
+  write_le16(out, static_cast<uint16_t>(value));
+  write_le16(out + 2, static_cast<uint16_t>(value >> 16));
+}
 
-  out.insert(out.end(), {'R', 'I', 'F', 'F'});
-  append_u32(riff_size);
-  out.insert(out.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
-  append_u32(16);
-  append_u16(1);
-  append_u16(channels);
-  append_u32(static_cast<uint32_t>(audio.sample_rate));
-  append_u32(byte_rate);
-  append_u16(block_align);
-  append_u16(bits_per_sample);
-  out.insert(out.end(), {'d', 'a', 't', 'a'});
-  append_u32(data_bytes);
-  for (float sample : audio.samples) {
-    sample = std::max(-1.0F, std::min(1.0F, sample));
-    const auto pcm = static_cast<int16_t>(std::lrint(sample * 32767.0F));
-    append_bytes(&pcm, sizeof(pcm));
+void write_pcm16_samples(unsigned char *out, const std::vector<float> &samples) {
+  constexpr size_t kBlockSamples = 4096;
+  // Convert in L1-friendly aligned blocks so both byte buffers share one loop.
+  int16_t pcm[kBlockSamples];
+  const uint16_t one = 1;
+  const bool little_endian = *reinterpret_cast<const unsigned char *>(&one) == 1;
+  for (size_t converted = 0; converted < samples.size();) {
+    const size_t count = std::min(kBlockSamples, samples.size() - converted);
+    const float *in = samples.data() + converted;
+    for (size_t i = 0; i < count; ++i) {
+      // Preserve the original clamp order, which maps NaN to +1.
+      const float sample = std::max(-1.0F, std::min(1.0F, in[i]));
+      pcm[i] = static_cast<int16_t>(
+          static_cast<int32_t>(std::nearbyint(sample * 32767.0F)));
+    }
+    if (little_endian) {
+      std::memcpy(out, pcm, count * sizeof(int16_t));
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        write_le16(out + i * sizeof(int16_t), static_cast<uint16_t>(pcm[i]));
+      }
+    }
+    out += count * sizeof(int16_t);
+    converted += count;
   }
+}
+
+template <typename Buffer>
+Buffer encode_wav(const engine::runtime::AudioBuffer &audio) {
+  validate_pcm16_audio(audio);
+  if (audio.channels > UINT16_MAX) {
+    throw std::runtime_error("WAV channel count exceeds the 16-bit field limit");
+  }
+  const uint32_t block_align =
+      static_cast<uint32_t>(audio.channels) * sizeof(int16_t);
+  if (block_align > UINT16_MAX) {
+    throw std::runtime_error(
+        "WAV block alignment exceeds the 16-bit field limit");
+  }
+  const uint64_t byte_rate =
+      static_cast<uint64_t>(audio.sample_rate) * block_align;
+  if (byte_rate > UINT32_MAX) {
+    throw std::runtime_error("WAV byte rate exceeds the 32-bit field limit");
+  }
+  const uint64_t data_bytes64 =
+      static_cast<uint64_t>(audio.samples.size()) * sizeof(int16_t);
+  if (data_bytes64 > 0xFFFFFFFFULL - 36ULL) {
+    throw std::runtime_error("WAV data chunk exceeds the 4 GiB RIFF limit (" +
+                             std::to_string(data_bytes64) + " bytes)");
+  }
+  if (data_bytes64 > std::numeric_limits<size_t>::max() - kWavHeaderBytes) {
+    throw std::runtime_error("WAV output exceeds the addressable buffer size");
+  }
+  const auto data_bytes = static_cast<uint32_t>(data_bytes64);
+
+  Buffer out(kWavHeaderBytes + static_cast<size_t>(data_bytes), 0);
+  auto *header = reinterpret_cast<unsigned char *>(out.data());
+  std::memcpy(header, "RIFF", 4);
+  write_le32(header + 4, 36 + data_bytes);
+  std::memcpy(header + 8, "WAVEfmt ", 8);
+  write_le32(header + 16, 16);
+  write_le16(header + 20, 1);
+  write_le16(header + 22, static_cast<uint16_t>(audio.channels));
+  write_le32(header + 24, static_cast<uint32_t>(audio.sample_rate));
+  write_le32(header + 28, static_cast<uint32_t>(byte_rate));
+  write_le16(header + 32, static_cast<uint16_t>(block_align));
+  write_le16(header + 34, kPcmBits);
+  std::memcpy(header + 36, "data", 4);
+  write_le32(header + 40, data_bytes);
+  write_pcm16_samples(header + kWavHeaderBytes, audio.samples);
   return out;
+}
+
+template <typename Buffer>
+Buffer encode_samples(const engine::runtime::AudioBuffer &audio) {
+  validate_pcm16_audio(audio);
+  Buffer out(audio.samples.size() * sizeof(int16_t), 0);
+  write_pcm16_samples(reinterpret_cast<unsigned char *>(out.data()),
+                      audio.samples);
+  return out;
+}
+
+} // namespace
+
+std::vector<uint8_t>
+encode_pcm16_wav(const engine::runtime::AudioBuffer &audio) {
+  return encode_wav<std::vector<uint8_t>>(audio);
 }
 
 std::vector<uint8_t>
 encode_pcm16_samples(const engine::runtime::AudioBuffer &audio) {
-  if (audio.sample_rate <= 0) {
-    throw std::runtime_error("audio output sample rate must be positive");
-  }
-  if (audio.channels <= 0) {
-    throw std::runtime_error("audio output channel count must be positive");
-  }
-  if (audio.samples.size() % static_cast<size_t>(audio.channels) != 0) {
-    throw std::runtime_error(
-        "audio output sample count must be divisible by channel count");
-  }
+  return encode_samples<std::vector<uint8_t>>(audio);
+}
 
-  std::vector<uint8_t> out;
-  out.reserve(audio.samples.size() * sizeof(int16_t));
-  auto append_bytes = [&](const void *data, size_t size) {
-    const auto *bytes = static_cast<const uint8_t *>(data);
-    out.insert(out.end(), bytes, bytes + size);
-  };
-  for (float sample : audio.samples) {
-    sample = std::max(-1.0F, std::min(1.0F, sample));
-    const auto pcm = static_cast<int16_t>(std::lrint(sample * 32767.0F));
-    append_bytes(&pcm, sizeof(pcm));
-  }
-  return out;
+std::string encode_pcm16_wav_string(const engine::runtime::AudioBuffer &audio) {
+  return encode_wav<std::string>(audio);
+}
+
+std::string
+encode_pcm16_samples_string(const engine::runtime::AudioBuffer &audio) {
+  return encode_samples<std::string>(audio);
 }
 
 void write_sse(HttpStreamWriter &writer, const std::string &json) {
@@ -885,13 +953,13 @@ std::string live_speech_timing_json(double request_start_to_first_audio_ms,
   return out.str();
 }
 
-bool stream_event_has_output(const engine::runtime::StreamEvent &event) {
+bool stream_event_has_output(const engine::runtime::StreamEvent &event, bool include_artifacts) {
   return (event.partial_text.has_value() &&
           !event.partial_text->text.empty()) ||
          (event.partial_text_snapshot.has_value() &&
           !event.partial_text_snapshot->text.empty()) ||
          event.audio_output.has_value() || !event.named_audio_outputs.empty() ||
-         !event.output_artifacts.empty();
+         (include_artifacts && !event.output_artifacts.empty());
 }
 
 bool task_result_has_output(const engine::runtime::TaskResult &result) {
@@ -925,16 +993,18 @@ static const char *artifact_kind_name(engine::runtime::ArtifactKind kind) {
   return "custom";
 }
 
-static void write_artifact_json(std::ostringstream &out,
+static void write_artifact_json(std::ostream &out,
                                 const engine::runtime::VoiceArtifact &artifact) {
   out << "{\"id\":" << json_quote(artifact.id)
       << ",\"kind\":" << json_quote(artifact_kind_name(artifact.kind))
-      << ",\"payload\":" << json_quote(base64_encode(artifact.payload))
-      << ",\"meta\":{";
-  bool first = true;
+      // Base64 contains no JSON escapes; avoid copying large video payloads through cJSON.
+      << ",\"payload\":\"" << base64_encode(artifact.payload)
+      << "\",\"meta\":{";
+  bool first_meta = true;
   for (const auto &[key, value] : artifact.meta) {
-    if (!first) out << ",";
-    first = false;
+    if (!first_meta)
+      out << ",";
+    first_meta = false;
     out << json_quote(key) << ":" << json_quote(value);
   }
   out << "}}";
@@ -1205,7 +1275,7 @@ streaming_task_result_json(const engine::runtime::TaskResult &result,
 }
 
 std::string stream_event_json(const engine::runtime::StreamEvent &event,
-                              bool diarization) {
+                              bool diarization, bool include_artifacts) {
   std::ostringstream out;
   out << "{";
   bool first = true;
@@ -1246,6 +1316,16 @@ std::string stream_event_json(const engine::runtime::StreamEvent &event,
     }
     out << "]";
   }
+  if (include_artifacts && !event.output_artifacts.empty()) {
+    field("artifacts");
+    out << "[";
+    for (size_t i = 0; i < event.output_artifacts.size(); ++i) {
+      if (i != 0)
+        out << ",";
+      write_artifact_json(out, event.output_artifacts[i]);
+    }
+    out << "]";
+  }
   if (!event.word_timestamps.empty()) {
     field("word_timestamps");
     out << "[";
@@ -1257,15 +1337,6 @@ std::string stream_event_json(const engine::runtime::StreamEvent &event,
           << ",\"end_sample\":" << event.word_timestamps[i].span.end_sample
           << ",\"word\":" << json_quote(event.word_timestamps[i].word)
           << ",\"confidence\":" << event.word_timestamps[i].confidence << "}";
-    }
-    out << "]";
-  }
-  if (!event.output_artifacts.empty()) {
-    field("artifacts");
-    out << "[";
-    for (size_t i = 0; i < event.output_artifacts.size(); ++i) {
-      if (i != 0) out << ",";
-      write_artifact_json(out, event.output_artifacts[i]);
     }
     out << "]";
   }

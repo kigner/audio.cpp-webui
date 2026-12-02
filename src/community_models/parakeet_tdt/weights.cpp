@@ -1,4 +1,5 @@
 #include "engine/community_models/parakeet_tdt/weights.h"
+#include "engine/community_models/parakeet_tdt/routing.h"
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/weight_binding.h"
@@ -67,12 +68,16 @@ ParakeetSubsamplingWeights load_subsampling(
     w.layers[1].depthwise_bias = store.load_f32_tensor(source, sub + ".layers.5.bias", {C});
     w.layers[1].pointwise = load_conv2d(store, source, sub + ".layers.6", conv_st, C, C, 1, 1, true);
     const int64_t ff = config.frontend.feature_size / enc.subsampling_factor;
-    // RelPositionalEncoding's xscaling (multiply by sqrt(d_model)) folded into
-    // the subsampling projection instead of running as its own ggml_scale over
-    // the encoder input. sqrt(1024) = 32 exactly, so this is bit-exact; see
-    // scaled_f32. Both weight and bias must be scaled, since the scale was
-    // applied after the linear.
-    const float xscale = std::sqrt(static_cast<float>(enc.hidden_size));
+    // RelPositionalEncoding's xscaling (x sqrt(d_model)) folded into the
+    // subsampling projection instead of running as its own ggml_scale over the
+    // encoder input. Both weight and bias must be scaled, since the scale is
+    // applied after the linear; for hidden_size 1024, sqrt = 32 (a power of
+    // two), so the fold is bit-exact (see scaled_f32).
+    //
+    // Existing packages keep the original fold, regardless of scale_input.
+    // New upstream-weight packages explicitly opt into the config's scaling.
+    const float xscale = enc.subsampling_scale_mode == ParakeetSubsamplingScaleMode::FromConfig && !enc.scale_input
+        ? 1.0f : std::sqrt(static_cast<float>(enc.hidden_size));
     w.linear.weight = store.make_from_f32(
         engine::core::TensorShape::from_dims({enc.hidden_size, C * ff}),
         matmul_st,
@@ -189,20 +194,12 @@ ParakeetFastConformerWeights load_encoder_weights(
 
 ParakeetTDTDecoderWeights load_decoder_weights(
     engine::core::BackendWeightStore & store, const engine::assets::TensorSource & source,
-    const ParakeetConfig & config, engine::assets::TensorStorageType st) {
+    const ParakeetTDTAssets & assets, engine::assets::TensorStorageType st) {
+    const auto & config = assets.config;
     ParakeetTDTDecoderWeights w;
     const int64_t H = config.decoder_hidden_size;
     w.embedding = store.load_tensor(source, "decoder.embedding.weight", st, {config.vocab_size, H});
-    w.lstm_layers.reserve(static_cast<size_t>(config.decoder_layers));
-    for (int64_t l = 0; l < config.decoder_layers; ++l) {
-        const std::string p = "decoder.lstm";
-        w.lstm_layers.push_back({
-            store.load_tensor(source, p + ".weight_ih_l" + std::to_string(l), st, {4*H, H}),
-            store.load_tensor(source, p + ".weight_hh_l" + std::to_string(l), st, {4*H, H}),
-            store.load_f32_tensor(source, p + ".bias_ih_l" + std::to_string(l), {4*H}),
-            store.load_f32_tensor(source, p + ".bias_hh_l" + std::to_string(l), {4*H}),
-        });
-    }
+    w.predictor = assets.impl->load_predictor(store, assets, st);
     w.decoder_projector = load_linear(store, source, "decoder.decoder_projector", st, H, H, true);
     w.joint_enc = load_linear(store, source, "encoder_projector", st, H, config.encoder.hidden_size, true);
     const int64_t jout = config.vocab_size + static_cast<int64_t>(config.durations.size());
@@ -218,7 +215,9 @@ std::shared_ptr<const ParakeetWeights> load_parakeet_weights(
     auto w = std::make_shared<ParakeetWeights>();
     w->store = std::make_shared<engine::core::BackendWeightStore>(backend, backend_type, "parakeet_tdt.weights", ctx_bytes);
     w->encoder = load_encoder_weights(*w->store, *assets.source, assets.config, matmul_st, conv_st);
-    w->decoder = load_decoder_weights(*w->store, *assets.source, assets.config, matmul_st);
+    if (assets.impl->load_encoder_input_block)
+        w->encoder.input_block = assets.impl->load_encoder_input_block(*w->store, assets, matmul_st);
+    w->decoder = load_decoder_weights(*w->store, *assets.source, assets, matmul_st);
     w->store->upload();
     assets.source->release_storage();
     debug::timing_log_scalar("parakeet_tdt.weights.upload_ms", engine::debug::elapsed_ms(t0, Clock::now()));

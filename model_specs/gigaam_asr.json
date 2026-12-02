@@ -2,31 +2,55 @@
   "schema_version": 1,
   "family": "gigaam_asr",
   "display_name": "GigaAM ASR",
-  "description": "GigaAM v3 and Multilingual Conformer speech recognition with CTC or RNN-T decoding.",
+  "description": "GigaAM v3 and Multilingual Conformer; GigaAM-v4 and Multilingual-v2 Zapformer speech recognition.",
   "category": "asr",
   "status": "supported",
   "tasks": [
     "asr"
   ],
   "modes": [
-    "offline"
+    "offline",
+    "streaming"
   ],
   "languages": [
     "ru",
+    "en",
     "kk",
     "ky",
     "uz",
-    "en"
+    "be",
+    "fr",
+    "es",
+    "ba",
+    "ka",
+    "hy",
+    "ro",
+    "tk",
+    "az",
+    "tg",
+    "de",
+    "it",
+    "nl",
+    "pl",
+    "pt",
+    "tt"
   ],
   "capabilities": {
     "asr": [
       "word_timestamps",
-      "vad_chunking"
+      "vad_chunking",
+      "partial_results"
     ]
   },
   "dependencies": [],
   "options": {
     "request": [
+      {
+        "name": "language",
+        "type": "string",
+        "description": "Multilingual-v2 language hint: auto, a language code, or a hyphen-separated mix such as ru-en.",
+        "required": false
+      },
       {
         "name": "return_timestamps",
         "type": "bool",
@@ -49,6 +73,15 @@
         "default": "auto"
       },
       {
+        "name": "endpoint_silence_ms",
+        "type": "int",
+        "description": "Zapformer streaming: end the segment after this much silence, as detected by the streaming VAD in gigaam_asr.vad_model_path, and decode the rest of the chunk at once; the next speech starts a fresh stream. 0 disables.",
+        "required": false,
+        "min": 0,
+        "max": 10000,
+        "default": 0
+      },
+      {
         "name": "audio_chunk_duration_sec",
         "type": "float",
         "description": "Maximum duration of each audio chunk in seconds.",
@@ -62,9 +95,29 @@
       {
         "name": "vad_model_path",
         "type": "path",
-        "description": "Offline VAD model used only with audio_chunk_mode=vad.",
+        "description": "VAD model used with audio_chunk_mode=vad (offline) and with endpoint_silence_ms (streaming; the model must support streaming, e.g. the bundled Silero VAD).",
         "required": false,
         "default": ""
+      },
+      {
+        "name": "head",
+        "type": "enum",
+        "description": "Zapformer dual-head checkpoints: e2e (punctuation and capitalization) or raw (normalized lowercase text). Ignored by single-head v3 and Multilingual checkpoints.",
+        "values": [
+          "e2e",
+          "raw"
+        ],
+        "required": false,
+        "default": "e2e"
+      },
+      {
+        "name": "future_context_ms",
+        "type": "int",
+        "description": "Zapformer streaming sessions: future context per encoder chunk in milliseconds (160, 320 or 640). Lower values react faster.",
+        "required": false,
+        "min": 40,
+        "max": 10000,
+        "default": 640
       },
       {
         "name": "weight_type",
@@ -187,6 +240,28 @@
       "target_directory": "GigaAM-ASR-GGUF",
       "files": [
         "GigaAM-ASR-GGUF/gigaam-multilingual-large-ctc-f16.gguf"
+      ],
+      "strip_prefix": "GigaAM-ASR-GGUF"
+    },
+    {
+      "id": "gigaam_multilingual_v2_rnnt_f16",
+      "display_name": "GigaAM Multilingual-v2 RNN-T F16 GGUF",
+      "format": "gguf",
+      "precision": "f16",
+      "target_directory": "GigaAM-ASR-GGUF",
+      "files": [
+        "GigaAM-ASR-GGUF/gigaam-multilingual-v2-rnnt-f16.gguf"
+      ],
+      "strip_prefix": "GigaAM-ASR-GGUF"
+    },
+    {
+      "id": "gigaam_multilingual_v2_rnnt_q8_0",
+      "display_name": "GigaAM Multilingual-v2 RNN-T Q8_0 GGUF",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "GigaAM-ASR-GGUF",
+      "files": [
+        "GigaAM-ASR-GGUF/gigaam-multilingual-v2-rnnt-q8_0.gguf"
       ],
       "strip_prefix": "GigaAM-ASR-GGUF"
     }

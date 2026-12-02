@@ -1171,6 +1171,9 @@ _UPDATED_STREAMING_RATES = {
     "vibevoice": 24000, "kokoro_tts": 24000, "higgs_audio_tts": 24000,
     "irodori_tts": 48000, "moss_tts_nano": 48000, "fish_drama3": 44100,
     "voxtral_tts": 24000, "ming3_tts": 24000,
+    # 上游 v0.9.x 为 IndexTTS2 增加了分段流式（docs/models/index_tts2.md），
+    # 输出经 S2Mel vocoder，采样率 22050。
+    "index_tts2": 22050,
 }
 
 

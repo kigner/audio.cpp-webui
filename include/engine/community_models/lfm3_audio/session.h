@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/framework/chat/session.h"
+
 // LFM3-Audio sessions. ASR: audio -> log-mel -> encoder -> backbone, greedy
 // text; with the chat request option the spoken input is answered instead of
 // transcribed. TTS: text -> backbone -> MaskGIT depth decoder, one audio
@@ -90,6 +92,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Downstream (Aixora) divergence: the s2s chat session keeps the manual
+// offline/streaming implementation instead of the upstream chat::TaskSession
+// base, because the local live-translation scenario needs staged
+// lfm3_audio.translation artifacts (recognized/translated/done) and exact
+// translation text that the shared chat framework does not publish.
 class Lfm3ChatSession final : public runtime::RuntimeSessionBase,
                               public runtime::IOfflineVoiceTaskSession,
                               public runtime::IStreamingVoiceTaskSession {

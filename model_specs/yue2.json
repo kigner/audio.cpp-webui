@@ -386,10 +386,11 @@
       {
         "name": "perf_mode",
         "type": "enum",
-        "description": "Performance preset; cuda_perf packs AR projections, aligns KV capacity to 256 tokens, retains stages and caps VAE tiles at 512 frames. Explicit controls override the preset. May change audio and substantially increase peak VRAM.",
+        "description": "Performance preset; cuda_perf packs AR projections, aligns KV capacity to 256 tokens, retains stages and caps VAE tiles at 512 frames. sycl_perf does the same without the VAE cap and also windows NAR, caches the NAR prefix and keeps the AR KV compact. Explicit controls override the preset. Default: sycl_perf on SYCL, otherwise off. May change audio and substantially increase peak VRAM.",
         "values": [
           "off",
-          "cuda_perf"
+          "cuda_perf",
+          "sycl_perf"
         ],
         "required": false,
         "default": "off"
@@ -426,6 +427,32 @@
         "description": "Query rows per eager NAR attention tile; nonpositive values select automatic tiling to keep each score matrix below 3 GiB.",
         "required": false,
         "default": 0
+      },
+      {
+        "name": "nar_window_frames",
+        "type": "int",
+        "description": "Longest NAR chunk in frames; attention cost grows with the square of the chunk length. Zero uses the largest chunk the context allows. Default 0, or 1024 with sycl_perf.",
+        "required": false,
+        "default": 0
+      },
+      {
+        "name": "nar_overlap_frames",
+        "type": "int",
+        "description": "Frames consecutive NAR windows share and crossfade in latent space. Must be below yue2.nar_window_frames. Default 0, or 64 with sycl_perf.",
+        "required": false,
+        "default": 0
+      },
+      {
+        "name": "nar_prefix_cache",
+        "type": "bool",
+        "description": "Compute the AR state of the prompt once and reuse it for every NAR chunk. Default false, true with sycl_perf.",
+        "required": false
+      },
+      {
+        "name": "compact_kv",
+        "type": "bool",
+        "description": "Size the AR KV for the expected stage length (1024 ABC tokens, 1792 or 4096 semantic tokens) and refill as needed, instead of 5120 tokens. Default false, true with sycl_perf.",
+        "required": false
       }
     ],
     "load": []

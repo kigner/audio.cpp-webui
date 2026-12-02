@@ -431,7 +431,10 @@ class TranslationSession:
                 with tempfile.TemporaryDirectory(prefix="audiocpp-interpretation-") as temp:
                     path = Path(temp) / "speech.wav"
                     path.write_bytes(wav_bytes(segment.pcm))
-                    body = {"model": self.model, "stream_format": "sse", "request": {"audio": str(path), "options": {
+                    # include_artifacts: 上游 v0.9.x 起流事件默认不携带 artifacts,
+                    # 实时翻译的双语记录依赖 lfm3_audio.translation artifact,须显式开启。
+                    body = {"model": self.model, "stream_format": "sse", "include_artifacts": True,
+                            "request": {"audio": str(path), "options": {
                         "language": self.source, "target_language": self.target,
                         "translation_context": translation_context(self.history), "stream_frames_per_event": 2}}}
                     if self.voice:

@@ -100,6 +100,14 @@ class V060BackendCompatibilityTests(unittest.TestCase):
             "sopro_tts": 24000,
             "voxcpm1": 16000,
             "zipvoice": 24000,
+            # 上游 v0.9.x 为 IndexTTS2 增加分段流式；S2Mel vocoder 输出 22050。
+            "index_tts2": 22050,
+        }
+        # 上游 v0.9.4–v0.9.7 合并新增、尚未接入模型中心的流式 TTS 家族。
+        # 接入 0.8.0 时从此集合移入 expected_rates（与 test_catalog_sync 的
+        # UNLISTED_FAMILIES 同步清理）。
+        pending_onboarding = {
+            "gigaedge_tts", "m5_tts", "pocket_tts_small", "zonos2", "zonos3",
         }
         spec_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "model_specs")
         backend_families = set()
@@ -113,7 +121,7 @@ class V060BackendCompatibilityTests(unittest.TestCase):
                     and "streaming" in spec.get("modes", [])):
                 backend_families.add(spec["family"])
 
-        self.assertEqual(backend_families, set(expected_rates))
+        self.assertEqual(backend_families - pending_onboarding, set(expected_rates))
         for family, sample_rate in expected_rates.items():
             with self.subTest(family=family):
                 entry = next(e for e in app.CATALOG["models"]
