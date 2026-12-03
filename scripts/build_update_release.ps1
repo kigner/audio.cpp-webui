@@ -13,6 +13,7 @@ param(
     [Parameter(Mandatory = $true)][string]$MinisignPublicKey,
     [string]$MinisignPath = "minisign.exe",
     [string]$PythonDepsSource = "",
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$PythonDepsVersion = $Version,
     [switch]$IncludeUpdater,
     [switch]$IncludeStandaloneApi,
     [string]$UpdaterMinisignBinary = "",
@@ -197,13 +198,15 @@ function Get-AppInputs {
         SpeakType `
         tools/model_manager_v2.py `
         tools/model_manager_deprecated.py `
-        tools/community_models/convert_glm_tts.py `
+        tools/gguf/glm_tts_weights_prepare.py `
+        tools/gguf/foundation_1_convert.py `
+        tools/gguf/nemo_conformer_ctc_convert.py `
+        tools/gguf/phonon2_asr_convert.py `
+        tools/gguf/underdog_bark3 `
         assets/model_manager `
         assets/framework/models/marblenet_vad `
         assets/framework/models/earshot_vad `
-        tools/community_models/convert_underdog_bark3.py `
-        tools/community_models/convert_underdog_bark3_plus.py `
-        tools/community_models/convert_underdog_bark3_standard.py `
+        assets/framework/models/silero_vad `
         model_specs)
     } finally {
         [Console]::OutputEncoding = $previousGitOutputEncoding
@@ -230,14 +233,16 @@ function Get-AppInputs {
         } elseif ($normalized -in @(
                       "tools/model_manager_v2.py",
                       "tools/model_manager_deprecated.py",
-                      "tools/community_models/convert_glm_tts.py",
-                      "tools/community_models/convert_underdog_bark3.py",
-                      "tools/community_models/convert_underdog_bark3_plus.py",
-                      "tools/community_models/convert_underdog_bark3_standard.py"
+                      "tools/gguf/glm_tts_weights_prepare.py",
+                      "tools/gguf/foundation_1_convert.py",
+                      "tools/gguf/nemo_conformer_ctc_convert.py",
+                      "tools/gguf/phonon2_asr_convert.py"
                   ) -or
+                  $normalized.StartsWith("tools/gguf/underdog_bark3/") -or
                   $normalized.StartsWith("assets/model_manager/") -or
                   $normalized.StartsWith("assets/framework/models/marblenet_vad/") -or
                   $normalized.StartsWith("assets/framework/models/earshot_vad/") -or
+                  $normalized.StartsWith("assets/framework/models/silero_vad/") -or
                   $normalized.StartsWith("model_specs/")) {
             $include = $true
         }
@@ -326,7 +331,7 @@ function New-PythonDepsArchive {
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
     return [pscustomobject]@{
-        Id = "python-deps"; Version = $Version; File = $fileName; Path = $zip
+        Id = "python-deps"; Version = $PythonDepsVersion; File = $fileName; Path = $zip
         Size = [int64](Get-Item -LiteralPath $zip).Length
         Sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     }

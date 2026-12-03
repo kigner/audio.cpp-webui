@@ -450,6 +450,7 @@ function Test-AppPayloadSelection {
                 "webui/workbench_static/index.html", "webui/realtime_static/index.html", "SpeakType/run.py",
                 "webui/workbench_static/i18n.js", "webui/workbench_static/locales/en.json",
                 "assets/framework/models/earshot_vad/earshot_vad.safetensors",
+                "assets/framework/models/silero_vad/silero_vad_16k.safetensors",
                 "webui/native/dist/index.html", "webui/native/demo_voices/prompt_text")) {
             Assert-True ($paths -contains $required) "app inputs omit $required"
         }
@@ -743,7 +744,7 @@ function Test-ReleaseBuilder {
     Assert-True (-not (Test-Path -LiteralPath $output)) "missing-baseline failure created release output"
     $builderOutput = @(& powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $builder `
         -Version "0.7.1" -PortableRoot $portable -BaselineRoot $baseline -AssetRevision "r2" -OutputDir $output -MinisignSecretKey $secret `
-        -MinisignPublicKey $publicKey -MinisignPath $signer -PythonDepsSource $pythonDepsSource `
+        -MinisignPublicKey $publicKey -MinisignPath $signer -PythonDepsSource $pythonDepsSource -PythonDepsVersion "0.7.0" `
         -IncludeUpdater -UpdaterMinisignBinary $signer -ReleaseNotesPath $releaseNotes -Stable -AllowDirty 2>&1)
     $exitCode = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorAction
@@ -769,6 +770,8 @@ function Test-ReleaseBuilder {
     }
     $manifest = Read-JsonFile (Join-Path $output "manifest-v0.7.1-r2.json")
     Assert-True (@($manifest.components).Count -eq 6) "release manifest does not contain all six component types"
+    $pythonDeps = $manifest.components | Where-Object { $_.id -eq "python-deps" }
+    Assert-True ($pythonDeps.version -eq "0.7.0") "release manifest changed the carried Python dependency version"
     Assert-True (@($manifest.preserve) -contains "webui/voice/**") "release manifest omitted voice preservation"
     Assert-True ([string]$manifest.supported_from -eq ">=0.7.0") "release manifest did not enforce the new baseline"
     Assert-True ([string]$manifest.update_baseline -eq '0.7.0') "signed manifest is missing its baseline"
@@ -789,7 +792,13 @@ function Test-ReleaseBuilder {
     foreach ($relative in @(
         "payload\tools\model_manager_v2.py",
         "payload\tools\model_manager_deprecated.py",
-        "payload\tools\community_models\convert_glm_tts.py",
+        "payload\tools\gguf\glm_tts_weights_prepare.py",
+        "payload\tools\gguf\foundation_1_convert.py",
+        "payload\tools\gguf\nemo_conformer_ctc_convert.py",
+        "payload\tools\gguf\phonon2_asr_convert.py",
+        "payload\tools\gguf\underdog_bark3\underdog_bark3_convert.py",
+        "payload\tools\gguf\underdog_bark3\underdog_bark3_plus_convert.py",
+        "payload\tools\gguf\underdog_bark3\underdog_bark3_standard_convert.py",
         "payload\model_specs\qwen3_asr.json",
         "payload\assets\framework\models\marblenet_vad\marblenet_vad.safetensors",
         "payload\assets\framework\models\marblenet_vad\marblenet_vad_config.json",

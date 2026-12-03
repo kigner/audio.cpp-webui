@@ -13,7 +13,7 @@
 >
 > Upstream audio.cpp v0.9.4–v0.9.7 merged with refreshed CPU / CUDA / Vulkan runtimes; Model center grows to **158 families / 227 entries**: Nemotron 3.5 Transcribe 30B (diarization, disk-offloadable experts), M5-TTS (Mandarin/Cantonese/Sichuanese cloning, streaming), ZONOS2 / ZONOS3-Mini (nine-language cloning, 44.1 kHz streaming), SoulX-Singer (singing synthesis/conversion), Real-time RE-USE and Voice Isolator, plus 30 entries in total; IndexTTS2 gains segment streaming.
 >
-> **[View the 0.7.7 release](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7).** Using a portable package based on 0.7.0 or later? Close the app and run **`update.bat`**; your models, voices, outputs and personal settings are preserved. For a first installation or an upgrade from 0.6.x or earlier, download the [complete 0.7.0 package](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.0), then run `update.bat` to reach 0.7.7.
+> **[View the 0.7.7 release](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7).** If you have version 0.7.0 or later, close the app and run **`update.bat`**. The updater preserves your models, voices, outputs and personal settings. For a first installation or an upgrade from 0.6.x or earlier, download the [complete Windows portable package](https://huggingface.co/kigner/audio.cpp-webui/resolve/main/Aixora-Studio.zip).
 
 <p align="center">
   <a href="webui/README.md">User guide</a> ·
@@ -57,7 +57,7 @@ The portable package includes Python and runtime dependencies. The launcher sele
 
 To update the portable package, exit the workspace and double-click **`update.bat`**. For everyday use, these are the two entry points. Keep `_env.bat` and `webui/start_webui.bat`: the launcher calls them automatically.
 
-**0.7.0 is a new full-package baseline.** Older packages can still update to 0.6.0 through the legacy channel; install the full **`Aixora-Studio.zip`** to move to 0.7.0. From 0.7.0 onward, updates use GitHub with Hugging Face and hf-mirror as fallbacks. Full packages use the same filename in the [Hugging Face repository](https://huggingface.co/kigner/audio.cpp-webui/tree/main); incremental archives retain their versioned `audiocpp-*` names. See the [updater guide](updater/README.md).
+**The current update channel supports 0.7.0 and later.** Users on older installations can install the current **`Aixora-Studio.zip`** to switch to this channel. Updates use GitHub with Hugging Face and hf-mirror as fallbacks. Full packages use the same filename in the [Hugging Face repository](https://huggingface.co/kigner/audio.cpp-webui/tree/main). Incremental archives keep their versioned `audiocpp-*` names. See the [updater guide](updater/README.md).
 
 When finished, choose **System settings → Exit workspace service**, or run `run_webui.bat --stop`. Closing the browser leaves the service running.
 

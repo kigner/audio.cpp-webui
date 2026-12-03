@@ -12,6 +12,7 @@ else
 fi
 check="$repo_root/scripts/check_demo_voices.ps1"
 "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$check" -Quiet </dev/null
+voice_baseline=102a27131e5245265fbc53ab196b96cd3e5a5097
 zero=0000000000000000000000000000000000000000
 while read -r local_ref local_sha remote_ref remote_sha; do
     [ "$local_sha" != "$zero" ] || continue
@@ -22,7 +23,18 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         commits=$(git rev-list "$remote_sha..$local_sha")
     fi
     for commit in $commits; do
-        "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$check" -Commit "$commit" -Quiet </dev/null
+        if git merge-base --is-ancestor "$voice_baseline" "$commit"; then
+            "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$check" -Commit "$commit" -Quiet </dev/null
+        else
+            status=$?
+            [ "$status" -eq 1 ] || exit "$status"
+            # Upstream history predates our sample contract and must carry no local voices.
+            voice_files=$(git ls-tree -r --name-only "$commit" -- webui/voice)
+            if [ -n "$voice_files" ]; then
+                echo "Unexpected voice files outside the frozen baseline history: $commit" >&2
+                exit 1
+            fi
+        fi
     done
 done
 echo "Frozen public voice samples verified before push."

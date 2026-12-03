@@ -13,7 +13,7 @@
 >
 > 合并上游 audio.cpp v0.9.4–v0.9.7 后端，升级 CPU / CUDA / Vulkan 运行时；模型中心扩展到 **158 个家族 / 227 个条目**：新增 Nemotron 3.5 Transcribe 30B（说话人分离，可磁盘卸载专家）、M5-TTS（普通话/粤语/四川话克隆，流式）、ZONOS2 / ZONOS3-Mini（九语言克隆，44.1 kHz 流式）、SoulX-Singer（歌声合成/转换）、Real-time RE-USE 与 Voice Isolator（实时增强/人声隔离）等 30 个条目；IndexTTS2 新增分段流式。
 >
-> **[查看 0.7.7 发布页](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7)。** 已安装 0.7.0 及以上整合包的用户，关闭程序后运行 **`update.bat`**；模型、音色、生成结果和个人配置会保留。首次使用或从 0.6.x 及更早版本升级，请先下载 [0.7.0 完整版整合包](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.0)，再运行 `update.bat` 更新到 0.7.7。
+> **[查看 0.7.7 发布页](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7)。** 已安装 0.7.0 及以上整合包的用户，关闭程序后运行 **`update.bat`**。更新会保留模型、音色、生成结果和个人配置。首次使用或从 0.6.x 及更早版本升级，请下载 [Windows 完整版整合包](https://huggingface.co/kigner/audio.cpp-webui/resolve/main/Aixora-Studio.zip)。
 
 <p align="center">
   <a href="webui/README.zh.md">中文使用说明</a> ·
@@ -57,7 +57,7 @@ Aixora Audio 把本地音频模型放进一个方便操作的工作空间。输�
 
 整合包更新时先退出工作空间，再双击 **`update.bat`**。日常使用只需这两个入口；`_env.bat` 和 `webui/start_webui.bat` 会由启动程序自动调用，请保留。
 
-**0.7.0 是新的完整版基线。** 旧版仍可通过原线路更新到 0.6.0；升级到 0.7.0 请重新安装完整 **`Aixora-Studio.zip`**。0.7.0 起使用 GitHub 主线路，Hugging Face 和 hf-mirror 作为备用。完整版在 [Hugging Face 仓库](https://huggingface.co/kigner/audio.cpp-webui/tree/main) 同名替换，增量包继续沿用带版本号的 `audiocpp-*` 名称。详见 [更新器说明](updater/README.md)。
+**当前更新线路支持 0.7.0 及以上版本。** 更早的版本可通过安装最新的 **`Aixora-Studio.zip`** 切换到这条线路。更新以 GitHub 为主，Hugging Face 和 hf-mirror 为备用。完整版在 [Hugging Face 仓库](https://huggingface.co/kigner/audio.cpp-webui/tree/main) 使用固定文件名，增量包继续使用带版本号的 `audiocpp-*` 名称。详见 [更新器说明](updater/README.md)。
 
 用完后可在 **系统设置 → 退出工作空间服务** 中退出，或运行 `run_webui.bat --stop`。关闭浏览器窗口后，后台服务会继续运行。
 

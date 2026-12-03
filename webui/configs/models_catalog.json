@@ -473,7 +473,7 @@
           "english": "en"
         }
       },
-      "input_hint": "Underdog Bark 3.0：英语语音识别，支持离线和缓冲式流式转写。请先用 tools/community_models/convert_underdog_bark3_standard.py 转换权重，将生成的 underdog-bark-3.0-mixed-f16.gguf 放入 models 文件夹；不提供一键下载。",
+      "input_hint": "Underdog Bark 3.0：英语语音识别，支持离线和缓冲式流式转写。请先用 tools/gguf/underdog_bark3/underdog_bark3_standard_convert.py 转换权重，将生成的 underdog-bark-3.0-mixed-f16.gguf 放入 models 文件夹；不提供一键下载。",
       "input_hint_en": "Underdog Bark 3.0: English offline and buffered-streaming ASR. Convert the source checkpoint with the matching converter and place underdog-bark-3.0-mixed-f16.gguf in models. Manual installation required."
     },
     {
@@ -495,7 +495,7 @@
           "english": "en"
         }
       },
-      "input_hint": "Underdog Bark 3.0：英语语音识别，支持离线和缓冲式流式转写。请先用 tools/community_models/convert_underdog_bark3_plus.py 转换权重，将生成的 underdog-bark-3.0-plus-mixed-f16.gguf 放入 models 文件夹；不提供一键下载。",
+      "input_hint": "Underdog Bark 3.0：英语语音识别，支持离线和缓冲式流式转写。请先用 tools/gguf/underdog_bark3/underdog_bark3_plus_convert.py 转换权重，将生成的 underdog-bark-3.0-plus-mixed-f16.gguf 放入 models 文件夹；不提供一键下载。",
       "input_hint_en": "Underdog Bark 3.0: English offline and buffered-streaming ASR. Convert the source checkpoint with the matching converter and place underdog-bark-3.0-plus-mixed-f16.gguf in models. Manual installation required."
     },
     {
@@ -517,7 +517,7 @@
           "english": "en"
         }
       },
-      "input_hint": "Underdog Bark 3.0：英语语音识别，支持离线和缓冲式流式转写。请先用 tools/community_models/convert_underdog_bark3.py 转换权重，将生成的 underdog-bark-3.0-pro-q8_0.gguf 放入 models 文件夹；不提供一键下载。",
+      "input_hint": "Underdog Bark 3.0：英语语音识别，支持离线和缓冲式流式转写。请先用 tools/gguf/underdog_bark3/underdog_bark3_convert.py 转换权重，将生成的 underdog-bark-3.0-pro-q8_0.gguf 放入 models 文件夹；不提供一键下载。",
       "input_hint_en": "Underdog Bark 3.0: English offline and buffered-streaming ASR. Convert the source checkpoint with the matching converter and place underdog-bark-3.0-pro-q8_0.gguf in models. Manual installation required."
     },
     {"id": "edda-asr", "display_name": "Edda ASR — 丹麦语识别", "family": "edda_asr", "path": "models/Edda-v0.2-Large-Hurtig-GGUF", "task": "asr", "mode": "offline", "display_name_en": "Edda ASR (Danish)", "download_id": "edda_v0_2_large_hurtig_q8_0", "min_vram_gb": 3, "input_hint": "丹麦语离线识别,Large Hurtig 版,支持投机解码(drafter)加速。", "input_hint_en": "Danish Whisper-large-v3 ASR (Edda v0.2 large) with optional lossless DFlash2 speculative decoding from the edda-v0.2-large-hurtig drafter."},
