@@ -196,7 +196,28 @@ class ScenarioTests(unittest.TestCase):
         self.assertIsNone(p["preview"])
         self.assertEqual(p["exports"], [])
 
+    def test_qwen_subtitles_need_alignment_but_tinyasr_can_run_without_it(self):
+        self.entries[0]["installed"] = False
+        self.b.MODEL_SPECS["qwen3_asr"]["capabilities"] = {"asr": ["word_timestamps"]}
+        cap = self.store.capabilities("zh", "en")
+        qwen = next(m for m in cap["asr_models"] if m["id"] == "qwen3-asr")
+        self.assertFalse(qwen["timestamps"])
+        self.assertTrue(qwen["missing_alignment"])
+        self.assertIsNone(cap["recommended_asr"])
+        self.assertIsNone(self.store.capabilities()["recommended_asr"])
+        p = self.update(self.create(False), asr_model="qwen3-asr")
+        with self.assertRaisesRegex(ValueError, "CrisperWhisper"):
+            self.store.submit(p["id"], {"action": "recognize", "revision": p["revision"]})
+        self.assertFalse(self.store.jobs)
+        self.entries.append(dict(id="tinyasr-zh", family="tinyasr", task="asr",
+                                 languages=["zh"], installed=True))
+        self.b.MODEL_SPECS["tinyasr"] = {"capabilities": {"asr": ["word_timestamps"]}}
+        for source in ("auto", "zh"):
+            self.assertEqual(self.store.capabilities(source)["recommended_asr"]["id"], "tinyasr-zh")
+        self.assertIsNone(self.store.capabilities("en")["recommended_asr"])
+
     def test_recommendations_require_installed_language_support_and_auto_detection(self):
+        self.entries.append(dict(id="crisperwhisper-align", family="crisperwhisper", task="align", installed=True))
         cap = self.store.capabilities("auto", "en")
         self.assertEqual(cap["recommended_asr"]["id"], "qwen3-asr")
         self.assertEqual(cap["recommended_tts"]["id"], "pocket-tts")

@@ -11,6 +11,7 @@ function fixture(){
   const capabilities={asr_models:[{id:'asr-recommended',name:'Recommended ASR',installed:true},{id:'asr-other',name:'Alternative ASR',installed:true}],tts_models:[{id:'tts-en',name:'English TTS',installed:true,languages:['en'],voices:['clear','warm']},{id:'tts-ja',name:'Japanese TTS',installed:true,languages:['ja'],voices:['japanese']},{id:'tts-reference',name:'Reference TTS',installed:true,languages:['en'],voices:[],voice_mode:'reference'}],recommended_asr:{id:'asr-recommended',reason:'适合当前语言与本地设备'},recommended_tts:{id:'tts-en',reason:'支持目标英语'},llm_defaults:{url:'https://fixture.invalid/v1',model:'fixture-llm',llm_api_key_set:true}};
   Object.assign(capabilities.tts_models[2],{accepts_voice_reference:true,require_voice:true,requires_reference_text:true});
   capabilities.tts_models.push({id:'tts-optional',name:'Optional reference TTS',installed:true,languages:['en'],voices:[],accepts_voice_reference:true,require_voice:false,send_reference_text:false});
+  state.capabilities=capabilities;
   state.referenceVoices=[{name:'library.wav',label:'测试音色',text:'音频库原文',url:`${API}/projects/project-1/files/library.wav`}];state.referenceTranscriptions=[];state.savedReferences=[];
   const cue=()=>[{id:'cue-1',start:0,end:2,text:'欢迎使用本应用。',translation:''},{id:'cue-2',start:2.2,end:5,text:'现在开始测试。',translation:''}];
   function complete(job){const p=state.project;switch(job.action){case'recognize':p.segments=cue();p.source_language='zh';break;case'translate':for(const [i,s] of p.segments.entries())if(!job.body.segment_ids||job.body.segment_ids.includes(s.id)){s.translation=job.body.options?.shorten?'Welcome.':i?'Let us begin the test.':'Welcome to this application.';s.translation_stale=false;s.audio_stale=!!s.audio;}break;case'synthesize':for(const s of p.segments)if(!job.body.segment_ids||job.body.segment_ids.includes(s.id)){s.audio={url:`${API}/projects/project-1/files/${s.id}.wav`,duration:s.speed>1?1.5:s.id==='cue-1'?2.4:2.2,speed:s.speed||1,status:'ready'};s.audio.overflow=s.audio.duration>s.end-s.start;s.audio_stale=false;}break;case'mix':{let offset=0;const timed=p.segments.map((s,i)=>{const start=s.start+offset,speed=p.video_follows_audio?1:s.speed??s.audio.speed??1,duration=s.audio.duration/speed;if(p.video_follows_audio)offset+=Math.max(0,duration-((p.segments[i+1]?.start??p.media.duration)-s.start));return {id:s.id,start,end:start+duration,speed};});p.output_timeline={duration:p.media.duration+offset,segments:timed};const ext=p.media.has_video?'mp4':'wav';p.preview={url:`${API}/projects/project-1/files/preview.${ext}`,name:`preview.${ext}`,duration:p.output_timeline.duration,has_video:p.media.has_video};break;}case'export':p.output_directory='D:/outputs/fixture-en';p.exports.push({name:'dubbed.wav',url:`${API}/exports/fixture-en/dubbed.wav`});break;case'export_subtitles':p.output_directory='D:/outputs/fixture-en';p.exports.push({name:`${job.body.layer}.${job.body.format}`,url:`${API}/exports/fixture-en/${job.body.layer}.${job.body.format}`});break;}p.revision++;p.job_id=null;job.status='completed';job.progress=100;job.message='任务完成';}
@@ -58,6 +59,28 @@ async function upload(page,subtitle=false){await page.locator('[data-scene-uploa
 async function stage(page,id){await page.locator(`[data-scene-step="${id}"].active`).waitFor();}
 async function enterReview(page){if(await action(page,'review').count())await action(page,'review').click();await stage(page,'review');}
 const cases=[
+ ['Qwen3-ASR without alignment explains the requirement and allows TinyASR instead',async(page,backend)=>{
+   backend.capabilities.asr_models=[
+     {id:'qwen3-asr',name:'Qwen3-ASR',family:'qwen3_asr',installed:true,missing_alignment:true},
+     {id:'tinyasr-zh',name:'TinyASR',family:'tinyasr',installed:true,languages:['zh']}
+   ];
+   backend.capabilities.recommended_asr={id:'tinyasr-zh'};
+   await page.addInitScript(()=>localStorage.setItem('audiocpp-ui-language','en'));
+   await page.goto(ORIGIN+'/#scenarios/subtitles');
+   const picker=page.locator('[data-scene-field="asr_model"]');
+   await picker.locator('option[value="tinyasr-zh"]').waitFor({state:'attached'});
+   assert.equal(await picker.inputValue(),'tinyasr-zh');
+   await upload(page);
+   await picker.selectOption('qwen3-asr');
+   const note=page.locator('[data-scene-alignment-hint]');
+   await note.waitFor();
+   assert.match(await note.innerText(),/install CrisperWhisper.*TinyASR/);
+   assert.ok(await action(page,'recognize').isDisabled());
+   await picker.selectOption('tinyasr-zh');
+   await note.waitFor({state:'hidden'});
+   await page.locator('[data-scene-action="recognize"]:enabled').waitFor();
+   assert.equal(await page.locator('[data-scene-field="source_language"]').inputValue(),'zh');
+ }],
  ['English workflow preserves source text and request languages through all stages',async(page,backend)=>{
    await page.addInitScript(()=>localStorage.setItem('audiocpp-ui-language','en'));
    await page.goto(ORIGIN+'/#scenarios/video-dubbing');

@@ -1121,6 +1121,7 @@
   "工作步骤": "Workflow Steps",
   "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。": "Based on peak memory for one CPU process on Windows with 4 threads and a 12.3-second clip, with extra headroom. Longer audio and concurrent tasks need more memory.",
   "分离背景音乐": "Separate Background Music",
+  "用 Qwen3-ASR 做字幕需要先在模型中心安装 CrisperWhisper。也可以选择自带时间戳的 TinyASR 语言包。": "To create subtitles with Qwen3-ASR, install CrisperWhisper in Models for alignment. You can also choose a TinyASR pack with built-in timestamps.",
   "TinyASR 离线识别，自带时间戳。纯人声可以关闭背景音乐分离。": "TinyASR runs offline and includes timestamps. Leave music separation off for speech-only recordings.",
   "添加音频或视频": "Add Audio or Video",
   "拖入音频或视频文件": "Drop audio or video here",

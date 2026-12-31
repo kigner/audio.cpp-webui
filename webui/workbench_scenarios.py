@@ -468,10 +468,17 @@ class ScenarioProjects:
                     continue
         return {"projects": sorted(projects, key=lambda p: p["updated_at"], reverse=True)}
 
+    @staticmethod
+    def subtitle_aligner(entries):
+        return next((e for e in entries if e.get("installed") and e.get("task") == "align"
+                     and e.get("family") == "crisperwhisper"), None)
+
     def models(self, task, entries=None):
         result = []
         specs = getattr(self.b, "MODEL_SPECS", {})
-        for entry in self.b.catalog_models() if entries is None else entries:
+        entries = self.b.catalog_models() if entries is None else entries
+        aligner = self.subtitle_aligner(entries) if task == "asr" else None
+        for entry in entries:
             if task_for(entry) != task or (task == "asr" and entry["family"] == "fish_realtime"):
                 continue
             profile = self.b.profile_for(entry)
@@ -479,6 +486,9 @@ class ScenarioProjects:
             params = (self.b.params_for_entry(entry) if hasattr(self.b, "params_for_entry")
                       else self.b.params_for(entry["id"]))
             languages = model_languages(entry, spec, profile, params) or spec.get("languages", [])
+            # Qwen3-ASR advertises optional timestamps, but this scenario uses
+            # a separate CrisperWhisper alignment pass after transcription.
+            qwen_asr = task == "asr" and entry["family"] == "qwen3_asr"
             voices = []
             for parameter in params:
                 if parameter.get("name") in {"voice", "voice_id", "speaker"} and parameter.get("choices"):
@@ -493,12 +503,13 @@ class ScenarioProjects:
                            "requires_reference_text": bool(profile.get("require_reference_text") or profile.get("require_reference_text_with_voice")),
                            "send_reference_text": bool(profile.get("send_reference_text", True)),
                            "min_vram_gb": entry.get("min_vram_gb"),
-                           "timestamps": "word_timestamps" in spec.get("capabilities", {}).get("asr", [])})
+                           "missing_alignment": qwen_asr and aligner is None,
+                           "timestamps": not qwen_asr and "word_timestamps" in spec.get("capabilities", {}).get("asr", [])})
         return result
 
     def recommend(self, models, language, task):
         language = language_code(language)
-        candidates = [m for m in models if m["installed"] and
+        candidates = [m for m in models if m["installed"] and not m.get("missing_alignment") and
                       (language == "auto" or not m["languages"] or
                        language in {language_code(v) for v in m["languages"]})]
         if language == "auto" and task == "asr":
@@ -785,6 +796,9 @@ class ScenarioProjects:
                 entry = self.b.catalog_by_id(p["asr_model" if action == "recognize" else "tts_model"])
                 if not entry or not entry.get("installed"):
                     raise ValueError("模型尚未安装，请先在模型中心准备模型。")
+                if (action == "recognize" and entry["family"] == "qwen3_asr"
+                        and self.subtitle_aligner(self.b.catalog_models()) is None):
+                    raise ValueError("用 Qwen3-ASR 做字幕需要先在模型中心安装 CrisperWhisper。也可以选择自带时间戳的 TinyASR 语言包。")
                 if action == "synthesize":
                     self.validate_tts_reference(p, entry)
             jobid = uuid.uuid4().hex
@@ -988,7 +1002,7 @@ class ScenarioProjects:
         p.update(confirmed_source=False, confirmed_translation=False, confirmed_audio=False, preview=None, exports=[])
 
     def align_details(self, job, p, audio, details):
-        aligner = next((e for e in self.b.catalog_models() if e.get("installed") and e.get("task") == "align" and e.get("family") == "crisperwhisper"), None)
+        aligner = self.subtitle_aligner(self.b.catalog_models())
         if aligner is None:
             raise ValueError("当前识别模型不提供字幕时间戳。请选择 CrisperWhisper，或先准备时间对齐模型。")
         self.checkpoint(job, "正在自动对齐字幕时间…", .85, "align")
