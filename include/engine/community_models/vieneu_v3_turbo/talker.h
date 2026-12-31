@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -49,7 +50,8 @@ public:
     VieNeuTalkerCodes generate(
         const VieNeuTalkerPrefill & prefill,
         const VieNeuTTSGenerationOptions & options,
-        float repetition_penalty = 1.05F);
+        float repetition_penalty = 1.05F,
+        const std::function<void(const std::vector<int32_t> &)> & on_frame = {});
     int64_t release_cached_step_graph();
 
 private:
@@ -70,7 +72,8 @@ public:
         size_t graph_arena_bytes,
         size_t talker_constant_context_bytes,
         size_t code_predictor_constant_context_bytes,
-        engine::assets::TensorStorageType weight_storage_type) const;
+        engine::assets::TensorStorageType weight_storage_type,
+        VieNeuCodePredictorBackend code_predictor_backend = VieNeuCodePredictorBackend::Auto) const;
 
     std::shared_ptr<VieNeuTalkerStepRuntime> create_step_runtime(
         std::shared_ptr<const VieNeuTalkerWeightsRuntime> weights,

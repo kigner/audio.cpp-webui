@@ -7,13 +7,16 @@
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/text/preparation.h"
+#include "engine/framework/text/text_normalization.h"
 #include "engine/models/irodori_tts/codec.h"
 #include "engine/models/irodori_tts/schedule.h"
 #include "engine/models/irodori_tts/condition_encoder.h"
 #include "engine/models/irodori_tts/rf_dit.h"
+#include "engine/framework/io/text.h"
 
 #include <ggml.h>
-#include <utf8proc.h>
 
 #include <algorithm>
 #include <cctype>
@@ -21,7 +24,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -33,6 +35,7 @@
 #include <vector>
 
 namespace engine::models::irodori_tts {
+namespace prep = engine::text::normalization;
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -110,6 +113,17 @@ runtime::SessionOptions require_supported_session_options(
   runtime::validate_spec_backed_session_options(
       validation_options, *checked_contract, kFamily, "Irodori-TTS");
   return options;
+}
+
+// Duration options keep double precision, as in the Python runtime.
+std::optional<double> parse_duration_option(
+    const std::unordered_map<std::string, std::string> &options,
+    std::string_view key) {
+  // The shared parser rejects malformed values.
+  if (!runtime::parse_float_option(options, {key})) {
+    return std::nullopt;
+  }
+  return std::stod(*runtime::find_option(options, {key}));
 }
 
 std::unordered_map<std::string, std::string> normalize_request_options(
@@ -200,22 +214,22 @@ generation_options_from_request(const runtime::TaskRequest &request,
     options.guidance_max_t = *value;
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"duration_scale"})) {
+          parse_duration_option(request.options, "duration_scale")) {
     options.duration_scale = *value;
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"duration_sec"})) {
-    if (*value > 0.0F) {
+          parse_duration_option(request.options, "duration_sec")) {
+    if (*value > 0.0) {
       options.duration_seconds = *value;
       options.duration_seconds_specified = true;
     }
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"min_duration_sec"})) {
+          parse_duration_option(request.options, "min_duration_sec")) {
     options.min_seconds = *value;
   }
   if (const auto value =
-          runtime::parse_float_option(request.options, {"max_duration_sec"})) {
+          parse_duration_option(request.options, "max_duration_sec")) {
     options.max_seconds = *value;
   }
   if (const auto value = runtime::parse_u32_option(request.options, {"seed"})) {
@@ -230,62 +244,7 @@ generation_options_from_request(const runtime::TaskRequest &request,
   return options;
 }
 
-std::vector<utf8proc_int32_t> decode_utf8(const std::string &text) {
-  std::vector<utf8proc_int32_t> out;
-  out.reserve(text.size());
-  const auto *data = reinterpret_cast<const utf8proc_uint8_t *>(text.data());
-  utf8proc_ssize_t offset = 0;
-  const auto size = static_cast<utf8proc_ssize_t>(text.size());
-  while (offset < size) {
-    utf8proc_int32_t codepoint = 0;
-    const auto width = utf8proc_iterate(data + offset, size - offset, &codepoint);
-    if (width <= 0) {
-      throw runtime::InvalidRequestError("Irodori-TTS text is not valid UTF-8");
-    }
-    out.push_back(codepoint);
-    offset += width;
-  }
-  return out;
-}
-
-std::string encode_utf8(const std::vector<utf8proc_int32_t> &codepoints) {
-  std::string out;
-  out.reserve(codepoints.size() * 3);
-  utf8proc_uint8_t buffer[4];
-  for (const auto codepoint : codepoints) {
-    const auto width = utf8proc_encode_char(codepoint, buffer);
-    out.append(reinterpret_cast<const char *>(buffer), static_cast<size_t>(width));
-  }
-  return out;
-}
-
-// REGEX_REPLACE_MAP of Python's text_normalization.py, applied per character:
-// symbols that are dropped (the class also holds U+E63E, a private-use
-// character between the double angle brackets and the circled digits),
-// dash-like characters that are dropped, and wave dashes that become the
-// long-vowel mark.
-std::optional<utf8proc_int32_t> python_regex_replacement(utf8proc_int32_t c) {
-  switch (c) {
-    case U';': case U'\u25BC': case U'\u2640': case U'\u2642':
-    case U'\u300A': case U'\u300B': case U'\u226A': case U'\u226B':
-    case U'\uE63E':
-    case U'\u2460': case U'\u2461': case U'\u2462': case U'\u2463':
-    case U'\u2464': case U'\u2465':
-    case U'\u02D7': case U'\u2043': case U'\u2212': case U'\u23AF':
-    case U'\u23E4': case U'\u2500': case U'\u2501': case U'\u2E3A':
-    case U'\u2E3B':
-      return std::nullopt;
-    case U'\uFF5E': case U'\u301C':
-      return U'\u30FC';
-    default:
-      if (c >= U'\u2010' && c <= U'\u2015') {
-        return std::nullopt;
-      }
-      return c;
-  }
-}
-
-utf8proc_int32_t closing_bracket(utf8proc_int32_t c) {
+char32_t closing_bracket(char32_t c) {
   switch (c) {
     case U'\u300C': return U'\u300D';  // corner brackets
     case U'\u300E': return U'\u300F';  // white corner brackets
@@ -297,7 +256,7 @@ utf8proc_int32_t closing_bracket(utf8proc_int32_t c) {
 }
 
 // Python's strip_outer_brackets: remove brackets that enclose the whole text.
-void strip_outer_brackets(std::vector<utf8proc_int32_t> &text) {
+void strip_outer_brackets(std::u32string &text) {
   while (text.size() >= 2) {
     const auto start = text.front();
     const auto end = text.back();
@@ -320,99 +279,56 @@ void strip_outer_brackets(std::vector<utf8proc_int32_t> &text) {
     if (!encloses_all || depth != 0) {
       break;
     }
-    text = std::vector<utf8proc_int32_t>(text.begin() + 1, text.end() - 1);
+    text = text.substr(1, text.size() - 2);
   }
-}
-
-std::string nfkc(const std::string &text) {
-  utf8proc_uint8_t *output = nullptr;
-  const auto size = utf8proc_map(
-      reinterpret_cast<const utf8proc_uint8_t *>(text.data()),
-      static_cast<utf8proc_ssize_t>(text.size()), &output,
-      static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE |
-                                     UTF8PROC_COMPAT));
-  const std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> normalized(
-      output, &std::free);
-  if (size < 0) {
-    throw runtime::InvalidRequestError(
-        "Irodori-TTS text normalization: " + std::string(utf8proc_errmsg(size)));
-  }
-  return std::string(reinterpret_cast<const char *>(normalized.get()),
-                     static_cast<size_t>(size));
-}
-
-// Python str.isspace(), for the strip() the Python runtime applies afterwards.
-bool python_space(utf8proc_int32_t c) {
-  return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 ||
-         c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
-         c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F ||
-         c == 0x3000;
 }
 
 // Python Irodori-TTS normalize_text(text).strip(), in the same order: literal
 // replacements, the per-character regex rules, collapsing long ellipsis runs,
 // strip_outer_brackets, NFKC, then "..." and "..".
 std::string normalize_text(std::string text) {
-  auto replace_all = [&](const std::string &from, const std::string &to) {
-    size_t pos = 0;
-    while ((pos = text.find(from, pos)) != std::string::npos) {
-      text.replace(pos, from.size(), to);
-      pos += to.size();
-    }
+  static constexpr std::pair<const char *, const char *> substitutions[] = {
+      {"\t", ""},
+      {"[n]", ""},
+      {"\\[n\\]", ""},
   };
-  replace_all("\t", "");
-  replace_all("[n]", "");
-  replace_all("\\[n\\]", "");
-  replace_all("\xE3\x80\x80", "");
-  replace_all("\xEF\xBC\x9F", "?");
-  replace_all("\xEF\xBC\x81", "!");
-  replace_all("\xE2\x99\xA5", "\xE2\x99\xA1");
-  replace_all("\xE2\x97\x8F", "\xE2\x97\x8B");
-  replace_all("\xE2\x97\xAF", "\xE2\x97\x8B");
-  replace_all("\xE3\x80\x87", "\xE2\x97\x8B");
+  for (const auto &[from, to] : substitutions) {
+    text = engine::text::replace_all(std::move(text), from, to);
+  }
 
-  std::vector<utf8proc_int32_t> codepoints;
-  for (const auto c : decode_utf8(text)) {
-    if (const auto replacement = python_regex_replacement(c)) {
-      codepoints.push_back(*replacement);
+  static const std::vector<engine::text::CodepointReplacement> rules{
+      {{0xFF1F, 0xFF1F}, "?"}, {{0xFF01, 0xFF01}, "!"}, {{0x2665, 0x2665}, u8"\u2661"},
+      {{0x25CF, 0x25CF}, u8"\u25CB"}, {{0x25EF, 0x25EF}, u8"\u25CB"}, {{0x3007, 0x3007}, u8"\u25CB"},
+      {{0xFF5E, 0xFF5E}, u8"\u30FC"}, {{0x301C, 0x301C}, u8"\u30FC"},
+      {{0x3000, 0x3000}, ""}, {{';', ';'}, ""}, {{0x25BC, 0x25BC}, ""},
+      {{0x2640, 0x2640}, ""}, {{0x2642, 0x2642}, ""}, {{0x300A, 0x300B}, ""},
+      {{0x226A, 0x226B}, ""}, {{0xE63E, 0xE63E}, ""}, {{0x2460, 0x2465}, ""},
+      {{0x02D7, 0x02D7}, ""}, {{0x2010, 0x2015}, ""}, {{0x2043, 0x2043}, ""},
+      {{0x2212, 0x2212}, ""}, {{0x23AF, 0x23AF}, ""}, {{0x23E4, 0x23E4}, ""},
+      {{0x2500, 0x2501}, ""}, {{0x2E3A, 0x2E3B}, ""},
+  };
+  try {
+    text = engine::text::replace_codepoints(text, rules);
+  } catch (const std::invalid_argument & error) {
+    throw runtime::InvalidRequestError(std::string("Irodori-TTS text is not valid UTF-8: ") + error.what());
+  }
+  if (!text.empty() && (closing_bracket(engine::text::first_codepoint(text)) ||
+                        text.find(u8"\u2026\u2026\u2026") != text.npos)) {
+    auto collapsed = engine::text::utf8_to_utf32(text);
+    // Limit ellipsis runs after deletions have joined adjacent marks.
+    size_t written = 0;
+    for (const auto c : collapsed) {
+      if (c == U'\u2026' && written >= 2 && collapsed[written - 1] == c && collapsed[written - 2] == c) continue;
+      collapsed[written++] = c;
     }
+    collapsed.resize(written);
+    strip_outer_brackets(collapsed);
+    text = engine::text::utf32_to_utf8(collapsed);
   }
-  // Runs of three or more U+2026 become two (Python's REGEX_REPLACE_MAP).
-  std::vector<utf8proc_int32_t> collapsed;
-  collapsed.reserve(codepoints.size());
-  for (size_t i = 0; i < codepoints.size();) {
-    size_t run = 0;
-    while (i + run < codepoints.size() && codepoints[i + run] == U'\u2026') {
-      ++run;
-    }
-    if (run >= 3) {
-      collapsed.insert(collapsed.end(), 2, U'\u2026');
-      i += run;
-    } else if (run > 0) {
-      collapsed.insert(collapsed.end(), run, U'\u2026');
-      i += run;
-    } else {
-      collapsed.push_back(codepoints[i++]);
-    }
-  }
-  strip_outer_brackets(collapsed);
-  text = nfkc(encode_utf8(collapsed));
-
-  replace_all("...", "\xE2\x80\xA6");
-  replace_all("..", "\xE2\x80\xA6");
-
-  auto trimmed = decode_utf8(text);
-  size_t begin = 0;
-  size_t end = trimmed.size();
-  while (begin < end && python_space(trimmed[begin])) {
-    ++begin;
-  }
-  while (end > begin && python_space(trimmed[end - 1])) {
-    --end;
-  }
-  return encode_utf8(std::vector<utf8proc_int32_t>(
-      trimmed.begin() + static_cast<std::ptrdiff_t>(begin),
-      trimmed.begin() + static_cast<std::ptrdiff_t>(end)));
+  // Folding dot runs does not change the whitespace at either edge.
+  text = prep::prepare_text(text, {prep::UnicodeForm::NFKC, prep::Whitespace::Trim});
+  text = engine::text::replace_all(std::move(text), "...", "…");
+  return engine::text::replace_all(std::move(text), "..", "…");
 }
 
 uint64_t mix_reference_audio_key(uint64_t key, uint64_t value) {
@@ -603,26 +519,6 @@ resolve_speaker_embedding_path(const runtime::TaskRequest &request,
     return std::nullopt;
   }
   return path;
-}
-
-std::string trim_ascii(std::string text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\n' ||
-                           text.front() == '\r' || text.front() == '\t')) {
-    text.erase(text.begin());
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\n' ||
-                           text.back() == '\r' || text.back() == '\t')) {
-    text.pop_back();
-  }
-  return text;
-}
-
-std::string lower_ascii(std::string text) {
-  std::transform(text.begin(), text.end(), text.begin(),
-                 [](unsigned char ch) {
-                   return static_cast<char>(std::tolower(ch));
-                 });
-  return text;
 }
 
 std::string escape_log_text(std::string_view text) {
@@ -937,11 +833,12 @@ IrodoriTTSSession::synthesize(const runtime::TaskRequest &request, bool streamin
     }
   }
   const auto reference_end = Clock::now();
+  const auto caption_start = Clock::now();
+  const auto caption_text = prep::prepare_text(first_request.caption,
+      {prep::UnicodeForm::Preserve, prep::Whitespace::Trim});
   IrodoriCaptionCondition caption;
   double tokenize_ms = 0.0;
   if (assets_->config.use_caption_condition) {
-    const auto caption_start = Clock::now();
-    const std::string caption_text = trim_ascii(first_request.caption);
     auto tokenized_caption =
         tokenizer_.encode_caption_padded(caption_text, assets_->config.max_caption_len);
     caption.token_ids = std::move(tokenized_caption.token_ids);
@@ -951,7 +848,7 @@ IrodoriTTSSession::synthesize(const runtime::TaskRequest &request, bool streamin
       std::fill(caption.mask.begin(), caption.mask.end(), 0);
     }
     tokenize_ms += debug::elapsed_ms(caption_start);
-  } else if (!trim_ascii(first_request.caption).empty()) {
+  } else if (!caption_text.empty()) {
     throw std::runtime_error("Irodori-TTS loaded checkpoint does not include "
                              "caption conditioning weights");
   }
@@ -1089,7 +986,7 @@ IrodoriTTSSession::make_request(const runtime::TaskRequest &request) const {
     }
     if (runtime::find_option(request.options, {"no_ref"}).has_value() &&
         out.no_ref) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "Irodori-TTS speaker embedding cannot be combined with no_ref=true");
     }
     if (!assets_->config.use_speaker_condition) {
@@ -1104,30 +1001,30 @@ IrodoriTTSSession::make_request(const runtime::TaskRequest &request) const {
   if (const auto value = runtime::parse_finite_float_option(
           request.options, {"reference_duration_sec", "max_ref_sec"})) {
     if (*value < 0.0F) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "Irodori-TTS reference_duration_sec must be non-negative");
     }
     out.max_ref_sec = *value;
   }
   out.generation = generation_options_from_request(request, assets_->config);
   if (out.generation.duration_scale <= 0.0F) {
-    throw std::runtime_error("Irodori-TTS duration_scale must be positive");
+    throw runtime::InvalidRequestError("Irodori-TTS duration_scale must be positive");
   }
   if (out.generation.min_seconds <= 0.0F ||
       out.generation.max_seconds < out.generation.min_seconds) {
-    throw std::runtime_error("Irodori-TTS invalid duration bounds");
+    throw runtime::InvalidRequestError("Irodori-TTS invalid duration bounds");
   }
   out.generation.guidance_mode =
-      lower_ascii(trim_ascii(out.generation.guidance_mode));
+      engine::io::lowercase_ascii(engine::io::trim_ascii_whitespace(out.generation.guidance_mode));
   const std::string mode = out.generation.guidance_mode;
   if (assets_->config.impl->validate_rf_guidance &&
       mode != "independent" && mode != "joint" && mode != "alternating") {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "Irodori-TTS guidance_mode must be independent, joint, or alternating");
   }
   if (assets_->config.impl->validate_rf_guidance &&
       out.generation.guidance_min_t > out.generation.guidance_max_t) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "Irodori-TTS guidance_min_t must be <= guidance_max_t");
   }
   return out;

@@ -189,7 +189,7 @@ public:
         }
         validate_request(request);
         const auto budget = text::parse_text_chunk_size_override(request.options).value_or(128);
-        if (budget <= 0) throw std::invalid_argument("zipvoice: text_chunk_size must be positive");
+        if (budget <= 0) throw runtime::InvalidRequestError("zipvoice: text_chunk_size must be positive");
         const auto mode = text::parse_text_chunk_mode_override(request.options).value_or(text::TextChunkMode::Default);
         const auto chunks = runtime::chunk_text_request(request, budget, mode);
         runtime::AudioBuffer merged;
@@ -219,7 +219,7 @@ public:
         reset();
         validate_request(request);
         const auto budget = text::parse_text_chunk_size_override(request.options).value_or(128);
-        if (budget <= 0) throw std::invalid_argument("zipvoice: text_chunk_size must be positive");
+        if (budget <= 0) throw runtime::InvalidRequestError("zipvoice: text_chunk_size must be positive");
         const auto mode = text::parse_text_chunk_mode_override(request.options).value_or(text::TextChunkMode::Default);
         stream_text_chunks_ = text::split_text_chunks(
             request.text_input->text, budget, mode);
@@ -321,6 +321,9 @@ private:
         req.espeak_data_path = espeak_data_path_;
         if (const auto v = runtime::find_option(request.options, {"language", "lang"})) req.lang = *v;
         req.num_steps = num_steps_;
+        if (const auto v = runtime::find_option(request.options, {"text_normalization"})) {
+            req.text_normalization = runtime::parse_bool_option(*v, "text_normalization");
+        }
         req.guidance_scale = guidance_scale_;
         req.t_shift = t_shift_;
         if (const auto v = runtime::find_option(request.options, {"num_inference_steps"})) {

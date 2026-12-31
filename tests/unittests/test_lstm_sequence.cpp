@@ -16,7 +16,8 @@ namespace {
 using namespace engine;
 
 std::vector<float> check(int64_t frames, int64_t batch, bool reverse,
-    core::BackendType backend = core::BackendType::Cpu, int64_t features = 3, int64_t width = 4, bool reuse = false) {
+    core::BackendType backend = core::BackendType::Cpu, int64_t features = 3, int64_t width = 4, bool reuse = false,
+    modules::LSTMSequenceAssembly assembly = modules::LSTMSequenceAssembly::Concat) {
     core::ExecutionContext execution({backend, 0, 1});
     std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
         ggml_init({32 * 1024 * 1024, nullptr, true}), ggml_free);
@@ -35,7 +36,7 @@ std::vector<float> check(int64_t frames, int64_t batch, bool reverse,
     const modules::LSTMSequenceWeights weights{{
         tensor(Shape::from_dims({4 * width, features})), tensor(Shape::from_dims({4 * width, width})),
         tensor(Shape::from_dims({4 * width})), tensor(Shape::from_dims({4 * width}))}};
-    const auto batched = modules::LSTMSequenceModule({features, width, reverse, true}).build(ctx, input, hidden, cell, weights);
+    const auto batched = modules::LSTMSequenceModule({features, width, reverse, true, false, assembly}).build(ctx, input, hidden, cell, weights);
     const auto fusion_friendly = modules::LSTMSequenceModule({features, width, reverse, true, true})
         .build(ctx, input, hidden, cell, weights);
     const auto bidirectional = modules::BidirectionalLSTMModule({features, width, false, true}).build(
@@ -107,6 +108,48 @@ std::vector<float> check(int64_t frames, int64_t batch, bool reverse,
     core::release_backend_graph_resources(execution.backend(), graph, true);
     return sequence;
 }
+
+void check_combined_bias(bool reverse, modules::LSTMPadding padding, modules::LSTMConcatOrder assembly) {
+    core::ExecutionContext execution({core::BackendType::Cpu, 0, 1});
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+        ggml_init({2 * 1024 * 1024, nullptr, true}), ggml_free);
+    core::ModuleBuildContext ctx{context.get(), "masked_lstm"};
+    auto tensor = [&](std::initializer_list<int64_t> dims) {
+        auto value = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims(dims));
+        ggml_set_input(value.tensor);
+        return value;
+    };
+    auto input = tensor({3, 1}), mask = tensor({3, 1}), initial = tensor({1, 1});
+    auto zero = tensor({4, 1}), forward = tensor({4}), backward = tensor({4});
+    const modules::LSTMCellWeights cell{zero, zero, forward, backward};
+    const modules::CombinedBiasLSTMWeights weights{{cell, cell}, forward, backward, 1, 1};
+    auto output = modules::build_combined_bias_lstm(ctx, input, weights, reverse, initial, initial,
+                                                    &mask, padding, assembly);
+    auto * graph = ggml_new_graph_custom(context.get(), 256, false);
+    ggml_build_forward_expand(graph, output.sequence.tensor);
+    ggml_build_forward_expand(graph, output.cell.tensor);
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+        ggml_backend_alloc_ctx_tensors(context.get(), execution.backend()), ggml_backend_buffer_free);
+    test::require(buffer != nullptr, "combined bias allocation");
+    core::write_tensor_f32(input, {0, 0, 0});
+    core::write_tensor_f32(mask, {1, 0, 1});
+    core::write_tensor_f32(initial, {0.25f});
+    core::write_tensor_f32(zero, {0, 0, 0, 0});
+    core::write_tensor_f32(forward, {0, 0, 0.5f, 0});
+    core::write_tensor_f32(backward, {0, 0, -0.5f, 0});
+    test::require(core::compute_backend_graph(execution.backend(), graph) == GGML_STATUS_SUCCESS, "masked LSTM");
+    // Only the candidate bias is nonzero. Each sigmoid gate is exactly 1/2.
+    const float candidate = std::tanh(reverse ? -0.5f : 0.5f);
+    const float first = (0.25f + candidate) / 2;
+    const float middle = padding == modules::LSTMPadding::Carry ? first : 0;
+    const float last = (middle + candidate) / 2;
+    const auto rows = core::read_tensor_f32(output.sequence.tensor);
+    test::require_close(rows[reverse ? 2 : 0], std::tanh(first) / 2, 1e-6f, "first hidden");
+    test::require_close(rows[1], std::tanh(middle) / 2, 1e-6f, "masked hidden");
+    test::require_close(rows[reverse ? 0 : 2], std::tanh(last) / 2, 1e-6f, "last hidden");
+    test::require_close(core::read_tensor_f32(output.cell.tensor)[0], last, 1e-6f, "carried cell");
+    core::release_backend_graph_resources(execution.backend(), graph, true);
+}
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -122,9 +165,18 @@ int main(int argc, char ** argv) {
             std::cout << "WebGPU 640-wide LSTM matches CPU with graph buffer reuse\n";
             return 0;
         }
+        for (bool reverse : {false, true})
+            for (auto padding : {modules::LSTMPadding::Reset, modules::LSTMPadding::Carry})
+                for (auto assembly : {modules::LSTMConcatOrder::Sequential, modules::LSTMConcatOrder::Balanced})
+                    check_combined_bias(reverse, padding, assembly);
         for (const auto frames : {1, 5, 6})
             for (const auto batch : {1, 3})
-                for (const bool reverse : {false, true}) check(frames, batch, reverse);
+                for (const bool reverse : {false, true}) {
+                    const auto expected = check(frames, batch, reverse);
+                    const auto direct = check(frames, batch, reverse, core::BackendType::Cpu, 3, 4, true,
+                        modules::LSTMSequenceAssembly::DirectWrite);
+                    test::require(direct == expected, "direct writes must preserve LSTM row order and values");
+                }
         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
         std::cout << "Batched LSTM matches independent sequences in all 12 cases\n";
         return 0;

@@ -1,3 +1,4 @@
+#include "engine/framework/core/execution_context.h"
 #include "engine/models/pocket_tts_small/conditioning.h"
 #include "engine/models/pocket_tts_small/assets.h"
 
@@ -8,6 +9,9 @@
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/core/backend.h"
 #include "unicode.h"
+#include "../pocket_tts/prompt_text.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -65,212 +69,16 @@ auto run_graph_with_backend(
     return result;
 }
 
-struct CodePoint {
-    uint32_t value = 0;
-    size_t length = 0;
-};
-
-// Decodes the UTF-8 sequence starting at `start`. A malformed sequence is returned as a
-// single opaque byte, so callers never read past it and never treat it as a letter.
-CodePoint decode_utf8_at(const std::string & text, size_t start) {
-    const auto lead = static_cast<unsigned char>(text[start]);
-    if (lead < 0x80) {
-        return {lead, 1};
-    }
-    size_t length = 0;
-    uint32_t value = 0;
-    if ((lead & 0xE0) == 0xC0) {
-        length = 2;
-        value = lead & 0x1F;
-    } else if ((lead & 0xF0) == 0xE0) {
-        length = 3;
-        value = lead & 0x0F;
-    } else if ((lead & 0xF8) == 0xF0) {
-        length = 4;
-        value = lead & 0x07;
-    } else {
-        return {0xFFFFFFFFU, 1};
-    }
-    if (start + length > text.size()) {
-        return {0xFFFFFFFFU, 1};
-    }
-    for (size_t i = 1; i < length; ++i) {
-        const auto next = static_cast<unsigned char>(text[start + i]);
-        if ((next & 0xC0) != 0x80) {
-            return {0xFFFFFFFFU, 1};
-        }
-        value = (value << 6) | (next & 0x3F);
-    }
-    return {value, length};
-}
-
-std::string encode_utf8(uint32_t value) {
-    std::string out;
-    if (value < 0x80) {
-        out.push_back(static_cast<char>(value));
-    } else if (value < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (value >> 6)));
-        out.push_back(static_cast<char>(0x80 | (value & 0x3F)));
-    } else if (value < 0x10000) {
-        out.push_back(static_cast<char>(0xE0 | (value >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (value & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xF0 | (value >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((value >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (value & 0x3F)));
-    }
-    return out;
-}
-
-// Uppercase of a lowercase Latin letter, or 0 when it has no single-code-point uppercase:
-// the reference capitalizes the first letter with str.upper(), which turns "état" into
-// "État" where a byte-wise toupper() left it lowercase.
-uint32_t latin_uppercase(uint32_t value) {
-    if (value >= 'a' && value <= 'z') {
-        return value - 0x20;
-    }
-    if (value >= 0x00E0 && value <= 0x00FE && value != 0x00F7) {
-        return value - 0x20;
-    }
-    if (value == 0x00FF) {
-        return 0x0178;
-    }
-    if (value == 0x0131) {
-        return 'I';
-    }
-    const bool even_upper = (value >= 0x0100 && value <= 0x012F) || (value >= 0x0132 && value <= 0x0137) ||
-        (value >= 0x014A && value <= 0x0177);
-    if (even_upper && (value & 1U) == 1U) {
-        return value - 1;
-    }
-    const bool odd_upper = (value >= 0x0139 && value <= 0x0148) || (value >= 0x0179 && value <= 0x017E);
-    if (odd_upper && (value & 1U) == 0U) {
-        return value - 1;
-    }
-    return 0;
-}
-
-std::string strip_ascii_whitespace(std::string text) {
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-        text.erase(text.begin());
-    }
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-        text.pop_back();
-    }
-    return text;
-}
-
 std::string prepare_pocket_tts_small_text(
-    std::string text,
+    const std::string & text,
     bool pad_with_spaces_for_short_inputs,
     bool remove_semicolons,
-    const std::vector<std::pair<std::string, std::string>> & replacements) {
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-        text.erase(text.begin());
-    }
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-        text.pop_back();
-    }
-    for (const auto & [from, to] : replacements) {
-        size_t offset = 0;
-        while ((offset = text.find(from, offset)) != std::string::npos) {
-            text.replace(offset, from.size(), to);
-            offset += to.size();
-        }
-    }
-    if (!replacements.empty()) {
-        std::string normalized;
-        bool space = false;
-        for (const unsigned char ch : text) {
-            if (std::isspace(ch)) {
-                space = !normalized.empty();
-            } else {
-                if (space) normalized.push_back(' ');
-                normalized.push_back(static_cast<char>(ch));
-                space = false;
-            }
-        }
-        text = std::move(normalized);
-        for (size_t i = 0; i < text.size(); ++i) {
-            if (text[i] != '.' && text[i] != '!' && text[i] != '?') continue;
-            size_t next = text.find_first_not_of(' ', i + 1);
-            if (next != std::string::npos && (text[next] == ',' || text[next] == ';' || text[next] == ':'))
-                text.erase(i + 1, next - i);
-        }
-    }
-    if (text.empty()) {
-        throw std::runtime_error("PocketTTS text prompt cannot be empty");
-    }
-
-    for (char & ch : text) {
-        if (ch == '\n' || ch == '\r') {
-            ch = ' ';
-        }
-    }
-    for (size_t i = 1; i < text.size();) {
-        if (text[i] == ' ' && text[i - 1] == ' ') {
-            text.erase(text.begin() + static_cast<ptrdiff_t>(i));
-        } else {
-            ++i;
-        }
-    }
-    if (remove_semicolons) {
-        std::replace(text.begin(), text.end(), ';', ',');
-    }
-    const CodePoint first = decode_utf8_at(text, 0);
-    if (const uint32_t upper = latin_uppercase(first.value); upper != 0) {
-        text.replace(0, first.length, encode_utf8(upper));
-    }
-    // Match upstream terminal punctuation, including trailing quotes/brackets.
-    size_t core_end = text.size();
-    uint32_t terminal = 0;
-    while (core_end > 0) {
-        size_t start = core_end - 1;
-        while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) --start;
-        terminal = decode_utf8_at(text, start).value;
-        if (terminal != '"' && terminal != '\'' && terminal != ')' && terminal != ']' &&
-            terminal != 0x201D && terminal != 0x2019 && terminal != 0x00BB && terminal != ' ') break;
-        core_end = start;
-    }
-    if (core_end > 0 && terminal != '.' && terminal != '!' && terminal != '?' && terminal != 0x2026) {
-        size_t weak_end = core_end;
-        while (weak_end > 0) {
-            size_t start = weak_end - 1;
-            while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) --start;
-            const auto value = decode_utf8_at(text, start).value;
-            if (value != ',' && value != ';' && value != ':' && value != '-' &&
-                value != 0x2013 && value != 0x2014 && value != ' ') break;
-            weak_end = start;
-        }
-        if (weak_end < core_end) {
-            text = text.substr(0, weak_end) + "." + strip_ascii_whitespace(text.substr(core_end));
-        } else {
-            text.push_back('.');
-        }
-    }
-    if (pad_with_spaces_for_short_inputs) {
-        int words = 0;
-        bool in_word = false;
-        for (const char ch : text) {
-            if (std::isspace(static_cast<unsigned char>(ch))) {
-                if (in_word) {
-                    ++words;
-                    in_word = false;
-                }
-            } else {
-                in_word = true;
-            }
-        }
-        if (in_word) {
-            ++words;
-        }
-        if (words < 5) {
-            text = "        " + text;
-        }
-    }
-    return text;
+    const std::vector<engine::text::CodepointReplacement> & replacements,
+    bool * short_prompt = nullptr) {
+    auto prepared = pocket_tts::prompt_text::prepare_prompt(text, replacements, remove_semicolons);
+    pocket_tts::prompt_text::capitalize(prepared, true);
+    pocket_tts::prompt_text::ensure_terminal_punctuation(prepared);
+    return pocket_tts::prompt_text::finish_prompt(prepared, pad_with_spaces_for_short_inputs, short_prompt);
 }
 
 std::vector<float> gather_token_embeddings(
@@ -352,23 +160,13 @@ bool is_word_char(uint32_t value) {
 // The reference's `\d\.\d+\W*$`: the text ends on a decimal number, as in "... a fee of $822.95,"
 // or "... is 3.14.". The digits are ASCII digits.
 bool ends_with_decimal_number(const std::string & text) {
-    size_t end = text.size();
-    while (end > 0) {
-        size_t start = end - 1;
-        while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
-            --start;
-        }
-        if (is_word_char(decode_utf8_at(text, start).value)) {
-            break;
-        }
-        end = start;
-    }
+    const auto characters = text::utf8_to_utf32(text);
+    size_t end = characters.size();
+    while (end > 0 && !is_word_char(characters[end - 1])) --end;
     size_t digits = end;
-    while (digits > 0 && std::isdigit(static_cast<unsigned char>(text[digits - 1])) != 0) {
-        --digits;
-    }
-    return digits < end && digits >= 2 && text[digits - 1] == '.' &&
-        std::isdigit(static_cast<unsigned char>(text[digits - 2])) != 0;
+    while (digits > 0 && text::is_ascii_digit(characters[digits - 1])) --digits;
+    return digits < end && digits >= 2 && characters[digits - 1] == U'.' &&
+        text::is_ascii_digit(characters[digits - 2]);
 }
 
 // A segment starts at the first token that is not a boundary token after a run of boundary
@@ -430,7 +228,7 @@ TextConditioningResult TextConditioner::prepare(
             text,
             manifest.model_config.pad_with_spaces_for_short_inputs,
             manifest.model_config.remove_semicolons,
-            manifest.model_config.replace_characters);
+            manifest.model_config.replace_characters, &result.short_prompt);
         if (manifest.tokenizer_pieces.empty()) {
             throw std::runtime_error("PocketTTS tokenizer pieces are not loaded");
         }
@@ -473,13 +271,9 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
         throw std::runtime_error("PocketTTS max_tokens must be positive");
     }
     const auto & pieces = manifest.tokenizer_pieces;
-    // Same normalization as the prompt the model will see, then stripped: the reference drops
-    // the short-input padding here and adds it back chunk by chunk in prepare().
-    const std::string prepared = strip_ascii_whitespace(prepare_pocket_tts_small_text(
-        text,
-        manifest.model_config.pad_with_spaces_for_short_inputs,
-        manifest.model_config.remove_semicolons,
-        manifest.model_config.replace_characters));
+    // Padding belongs to the final chunk, not the tokenizer budget.
+    const auto prepared = prepare_pocket_tts_small_text(text, false, manifest.model_config.remove_semicolons,
+        manifest.model_config.replace_characters);
     const std::vector<int32_t> tokens = tokenizers::tokenize_sentencepiece(pieces, prepared);
     const std::vector<TextSegment> sentences = segments_from_boundaries(
         pieces,
@@ -496,7 +290,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
             continue;
         }
         const std::vector<int32_t> sub_tokens =
-            tokenizers::tokenize_sentencepiece(pieces, strip_ascii_whitespace(sentence.text));
+            tokenizers::tokenize_sentencepiece(pieces, io::trim_ascii_whitespace(sentence.text));
         std::vector<TextSegment> parts = segments_from_boundaries(
             pieces,
             sub_tokens,
@@ -521,7 +315,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
         while (!previous.empty() && std::isspace(static_cast<unsigned char>(previous.back()))) {
             previous.pop_back();
         }
-        previous += " " + strip_ascii_whitespace(segment.text);
+        previous += " " + io::trim_ascii_whitespace(segment.text);
         glued.back().token_count += segment.token_count;
     }
     refined = std::move(glued);
@@ -536,7 +330,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
             continue;
         }
         if (current_tokens + segment.token_count > max_tokens) {
-            chunks.push_back(strip_ascii_whitespace(current));
+            chunks.push_back(io::trim_ascii_whitespace(current));
             current = segment.text;
             current_tokens = segment.token_count;
         } else {
@@ -545,7 +339,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
         }
     }
     if (!current.empty()) {
-        chunks.push_back(strip_ascii_whitespace(current));
+        chunks.push_back(io::trim_ascii_whitespace(current));
     }
     return chunks;
 }
@@ -655,11 +449,12 @@ VoiceConditioningResult VoiceConditioner::prepare(
     const models::pocket_tts_small::VoiceConditioningPlan & plan,
     const models::pocket_tts_small::Assets & manifest,
     const models::pocket_tts_small::BackendWeights & weights,
-    ggml_backend_t backend,
-    int threads,
+    const core::ExecutionContext & execution,
     size_t mimi_encoder_graph_context_bytes,
     size_t flow_weights_view_context_bytes,
     size_t flow_step_graph_context_bytes) const {
+    auto backend = execution.backend();
+    const int threads = execution.config().threads;
     VoiceConditioningResult result;
     int64_t prompt_frames = 0;
     const double prepare_ms = engine::debug::measure_ms([&]() {
@@ -702,8 +497,17 @@ VoiceConditioningResult VoiceConditioner::prepare(
         const auto audio = plan.clone_audio.has_value()
             ? prepare_conditioning_audio(*plan.clone_audio, sample_rate, frame_size, plan.truncate_clone_audio)
             : load_conditioning_audio(plan.clone_audio_path, sample_rate, frame_size, plan.truncate_clone_audio);
-        auto prompt_embedding =
-            mimi_encoder_.encode_prompt_embedding(backend, threads, manifest, weights, audio, mimi_encoder_graph_context_bytes);
+        const auto & c = manifest.model_config;
+        if (!mimi_encoder_) {
+            codecs::MimiEncoderConfig config{c.mimi_heads, c.mimi_intermediate_size, c.mimi_context,
+                {4, 5, 6}, static_cast<int>(c.mimi_encoder_upsample_stride), modules::GeluApproximation::Tanh};
+            mimi_encoder_ = std::make_unique<codecs::MimiEncoderRuntime>(execution, std::move(config),
+                weights.mimi_encoder, weights.flow.speaker_proj_weight, mimi_encoder_graph_context_bytes);
+        }
+        MimiPromptEmbedding prompt_embedding;
+        const double encode_ms = debug::measure_ms([&] { prompt_embedding.values = mimi_encoder_->encode_prompt(audio); });
+        debug::timing_log_scalar("pocket_tts_small.mimi_encoder_ms", encode_ms);
+        prompt_embedding.frames = static_cast<int64_t>(prompt_embedding.values.size()) / c.flow_dim;
         prompt_embedding = append_bos_voice_embedding(manifest, weights.host, std::move(prompt_embedding));
         prompt_frames = prompt_embedding.frames;
         result = VoiceConditioningResult{

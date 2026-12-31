@@ -1,3 +1,5 @@
+#include "test_cpu_threads.h"
+#include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/core/graph_workspace.h"
 #include "engine/framework/core/prepared_graph.h"
 #include "engine/framework/debug/profiler.h"
@@ -214,7 +216,7 @@ void check_regions(core::ExecutionContext & execution) {
         if (mode == 1) {
             std::vector<ggml_backend_t> backends{execution.backend()};
             if (!core::is_host_backend(execution.backend())) {
-                host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, 8});
+                host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, engine::test::cpu_threads(8)});
                 backends.push_back(host->backend());
             }
             auto * scheduler = owner.create_scheduler(std::move(backends));
@@ -342,7 +344,7 @@ void check_region_contracts(core::ExecutionContext & execution) {
             owner.replace_region(0, {{second, result}, {result}, {}}, std::make_unique<TestRegion>(second_stats));
             std::vector<ggml_backend_t> backends{execution.backend()};
             if (!core::is_host_backend(execution.backend())) {
-                host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, 8});
+                host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, engine::test::cpu_threads(8)});
                 backends.push_back(host->backend());
             }
             owner.create_scheduler(std::move(backends));
@@ -417,7 +419,7 @@ void check_region_optimizer_barriers(core::ExecutionContext & execution) {
         ggml_build_forward_expand(owner.graph(), advance);
         std::vector<ggml_backend_t> backends{execution.backend()};
         if (!core::is_host_backend(execution.backend())) {
-            host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, 8});
+            host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, engine::test::cpu_threads(8)});
             backends.push_back(host->backend());
         }
         owner.create_scheduler(std::move(backends));
@@ -469,7 +471,7 @@ void check_region_optimizer_barriers(core::ExecutionContext & execution) {
         if (scheduler) {
             std::vector<ggml_backend_t> backends{execution.backend()};
             if (!core::is_host_backend(execution.backend())) {
-                host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, 8});
+                host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, engine::test::cpu_threads(8)});
                 backends.push_back(host->backend());
             }
             owner.create_scheduler(std::move(backends));
@@ -484,7 +486,7 @@ void check_scheduler_region_contracts(core::ExecutionContext & execution) {
     std::unique_ptr<core::ExecutionContext> host;
     auto * cpu = execution.backend();
     if (!core::is_host_backend(cpu)) {
-        host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, 8});
+        host = std::make_unique<core::ExecutionContext>(core::BackendConfig{core::BackendType::Cpu, 0, engine::test::cpu_threads(8)});
         cpu = host->backend();
     }
     const auto callback = [](ggml_backend_t, ggml_cgraph *, void *) { return GGML_STATUS_FAILED; };
@@ -639,6 +641,44 @@ void check_owned_graph(core::ExecutionContext & execution) {
     }
 }
 
+void check_weight_reload(core::ExecutionContext & execution) {
+    core::BackendWeightStore weights(execution.backend(), execution.backend_type(),
+        "test.reload.weights", 65536, nullptr, core::BackendWeightStore::UploadRetention::Retain);
+    const auto weight = weights.make_f32(core::TensorShape::from_dims({33}), std::vector<float>(33, 7));
+    core::PreparedGraph owner(execution, {"test.reload.graph", 65536, 128});
+    auto & ctx = owner.build_context();
+    const auto input = core::make_tensor(ctx, GGML_TYPE_F32, weight.shape);
+    ggml_set_input(input.tensor);
+    const auto view = modules::SliceModule({0, 1, 32}).build(ctx, weight);
+    const auto x = modules::SliceModule({0, 0, 32}).build(ctx, input);
+    const auto output = modules::AddModule().build(ctx, x, view);
+    ggml_set_output(output.tensor);
+    ggml_build_forward_expand(owner.graph(), output.tensor);
+    auto * metadata = owner.graph();
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        weights.upload();
+        require(weights.uploaded(), "retained weights were not reuploaded");
+        owner.allocate_releasable();
+        core::write_tensor_f32(input, std::vector<float>(33, float(cycle)));
+        owner.compute();
+        require(core::read_tensor_f32(output.tensor) == std::vector<float>(32, float(cycle + 7)),
+            "reuploaded weights or dependent views used stale storage");
+        owner.release_buffers();
+        view.tensor->data = nullptr;
+        view.tensor->buffer = nullptr;
+        view.tensor->extra = nullptr;
+        weights.release_buffer();
+        require(!weights.uploaded() && !weight.tensor->data && owner.graph() == metadata,
+            "weight release retained storage or rebuilt graph metadata");
+    }
+    core::BackendWeightStore ordinary(execution.backend(), execution.backend_type(), "test.reload.disabled", 65536);
+    ordinary.make_f32(core::TensorShape::from_dims({1}), {1});
+    ordinary.upload();
+    bool rejected = false;
+    try { ordinary.release_buffer(); } catch (const std::logic_error &) { rejected = true; }
+    require(rejected && ordinary.uploaded(), "ordinary weights silently became releasable");
+}
+
 void check_buffer_release(core::ExecutionContext & execution) {
     constexpr int64_t width = 32768;
     core::PreparedGraph parameters(execution, {"test.release.parameters", 65536, 32, 65536});
@@ -666,7 +706,20 @@ void check_buffer_release(core::ExecutionContext & execution) {
     auto * metadata = ctx.ggml;
     auto * allocation_graph = owner.graph();
     for (int cycle = 0; cycle < 3; ++cycle) {
-        owner.allocate_persistent();
+        if (cycle == 1) {
+            // Force the two persistent roots into separate buffers, then reuse the same graph.
+            auto * type = ggml_backend_get_default_buffer_type(execution.backend());
+            struct RestoreLimit {
+                ggml_backend_buffer_type_t type;
+                decltype(type->iface.get_max_size) original;
+                ~RestoreLimit() { type->iface.get_max_size = original; }
+            } restore{type, type->iface.get_max_size};
+            type->iface.get_max_size = [](ggml_backend_buffer_type_t) -> size_t { return width * sizeof(float); };
+            owner.allocate_persistent();
+            require(input.tensor->buffer != saved.tensor->buffer, "persistent allocation did not split");
+        } else {
+            owner.allocate_persistent();
+        }
         owner.allocate_releasable();
         for (int request = 0; request < 6; ++request) {
             const float value = static_cast<float>(cycle * 9 + request);
@@ -1419,7 +1472,7 @@ void check_entry_point_contracts(core::ExecutionContext & execution) {
 }
 
 void check_scheduler(core::ExecutionContext & execution) {
-    core::ExecutionContext cpu({core::BackendType::Cpu, 0, 8});
+    core::ExecutionContext cpu({core::BackendType::Cpu, 0, engine::test::cpu_threads(8)});
     struct Evaluation { ggml_tensor * watched = nullptr; int completed = 0; } evaluation;
     core::PreparedGraph owner(execution, {"test.scheduled", 256 * 1024, 128, 64 * 1024});
     auto & state = owner.persistent_build_context();
@@ -1544,10 +1597,11 @@ int main(int argc, char ** argv) {
             else if (backend == "vulkan") type = core::BackendType::Vulkan;
             else if (backend != "cpu") throw std::runtime_error("Unsupported test backend: " + backend);
         }
-        core::ExecutionContext execution({type, 0, 8});
+        core::ExecutionContext execution({type, 0, engine::test::cpu_threads(8)});
         for (int lifetime = 0; lifetime < 2; ++lifetime) {
             check_owned_graph(execution);
             check_buffer_release(execution);
+            check_weight_reload(execution);
             check_workspace(execution);
             check_workspace_sizes(execution);
             check_graph_set(execution);

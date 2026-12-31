@@ -7,7 +7,6 @@
 #include "engine/framework/rknn/engine_resources.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
-#include "engine/framework/text/utf8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -74,7 +73,7 @@ int64_t chunk_size_from_request(const runtime::TaskRequest & request) {
         {"text_chunk_size", "chunk_size"});
     const int64_t chunk_size = value.value_or(280);
     if (chunk_size <= 0) {
-        throw std::runtime_error("Inflect v2 text_chunk_size must be positive");
+        throw runtime::InvalidRequestError("Inflect v2 text_chunk_size must be positive");
     }
     return chunk_size;
 }
@@ -82,7 +81,7 @@ int64_t chunk_size_from_request(const runtime::TaskRequest & request) {
 void validate_chunk_mode(const runtime::TaskRequest & request) {
     if (const auto value = runtime::find_option(request.options, {"text_chunk_mode", "chunk_mode"})) {
         if (*value != "word_budget" && *value != "default") {
-            throw std::runtime_error(
+            throw runtime::InvalidRequestError(
                 "Inflect v2 text_chunk_mode must be word_budget");
         }
     }
@@ -123,14 +122,18 @@ InflectV2Session::InflectV2Session(
           {{"ggml", {options.backend.type}, {}, {}},
            {"rknn", {}, {"main"}, {}}}}});
     const auto & decoder_plan = exec_plan.at("decoder");
-    const std::string rknn_decoder_path = decoder_plan.impl == "rknn"
-        ? engine::rknn::resolve_engine_path(
-              decoder_plan.artifacts.at("main"), assets_->resources.model_directory())
-        : std::string{};
-    runtime_ = std::make_unique<InflectV2VitsRuntime>(
-        assets_,
-        options.backend,
-        rknn_decoder_path);
+    modules::VitsExecutionPlan plan;
+    if (decoder_plan.impl == "rknn") {
+        auto decoder = std::make_shared<InflectV2RknnDecoder>(
+            engine::rknn::resolve_engine_path(decoder_plan.artifacts.at("main"), assets_->resources.model_directory()),
+            assets_->config.inter_channels, assets_->config.hop_length);
+        plan.decode = [decoder](const float * data, int64_t channels, int64_t frames) {
+            return decoder->decode(data, channels, frames);
+        };
+    }
+    execution_ = std::make_unique<core::ExecutionContext>(options.backend);
+    runtime_ = std::make_unique<modules::VitsRuntime>(*assets_->weights, assets_->config, *execution_,
+                                                     std::move(plan), kFamily);
 }
 
 InflectV2Session::~InflectV2Session() = default;
@@ -144,16 +147,16 @@ void InflectV2Session::prepare(const runtime::SessionPreparationRequest & reques
     mark_prepared();
 }
 
-InflectV2GenerationOptions InflectV2Session::generation_options(
+modules::VitsGenerationOptions InflectV2Session::generation_options(
     const runtime::TaskRequest & request) const {
-    InflectV2GenerationOptions out;
+    modules::VitsGenerationOptions out;
     if (const auto value = runtime::parse_finite_float_option(
             request.options,
             {"speed", "speaking_rate"})) {
         out.speaking_rate = *value;
     }
     if (out.speaking_rate < 0.5F || out.speaking_rate > 2.0F) {
-        throw std::runtime_error("Inflect v2 speed must be between 0.5 and 2.0");
+        throw runtime::InvalidRequestError("Inflect v2 speed must be between 0.5 and 2.0");
     }
     if (const auto value = runtime::parse_finite_float_option(
             request.options,
@@ -161,7 +164,7 @@ InflectV2GenerationOptions InflectV2Session::generation_options(
         out.variation = *value;
     }
     if (out.variation < 0.0F || out.variation > 1.0F) {
-        throw std::runtime_error("Inflect v2 variation must be between 0.0 and 1.0");
+        throw runtime::InvalidRequestError("Inflect v2 variation must be between 0.0 and 1.0");
     }
     if (const auto value = runtime::parse_u32_option(request.options, {"seed"})) {
         out.seed = *value;
@@ -204,7 +207,7 @@ runtime::TaskResult InflectV2Session::run(const runtime::TaskRequest & request) 
         auto chunk_options = base_options;
         chunk_options.seed += static_cast<uint32_t>(index);
         auto audio = runtime_->synthesize(frontend.token_ids, chunk_options);
-        apply_inflect_v2_edge_fade(audio.samples, audio.sample_rate);
+        modules::apply_vits_edge_fade(audio.samples, audio.sample_rate);
         runtime::append_audio_buffer(merged, audio);
     }
     for (float & sample : merged.samples) {

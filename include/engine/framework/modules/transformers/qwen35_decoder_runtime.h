@@ -2,13 +2,17 @@
 
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/execution_context.h"
+#include "engine/framework/modules/gated_delta_net_module.h"
 #include "engine/framework/modules/norm_modules.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace engine::moe { class MoePreparedGraph; }
 
 namespace engine::modules {
 
@@ -30,6 +34,7 @@ struct Qwen35DecoderConfig {
     float rope_theta = 10000000.0F;
     float partial_rotary_factor = 0.25F;
     std::string weight_prefix = "backbone_llm.model.language_model";
+    // With untied embeddings, empty omits the output projection for hidden-state consumers.
     std::string lm_head_prefix = "backbone_llm.lm_head";
     bool tie_word_embeddings = false;
     bool round_bf16_activations = false;
@@ -37,6 +42,15 @@ struct Qwen35DecoderConfig {
     // Allocate cached-decode state on first use instead of construction.
     bool lazy_decode_cache = false;
     RMSNormLowering rms_norm_lowering = RMSNormLowering::Default;
+    ggml_prec projection_precision = GGML_PREC_DEFAULT;
+    GatedDeltaNetQkNorm linear_qk_norm = GatedDeltaNetQkNorm::L2;
+    GatedDeltaNetValueHeadOrder linear_value_head_order = GatedDeltaNetValueHeadOrder::Grouped;
+    // Optional feed-forward override for prepared MoE graphs. The input has
+    // already passed the decoder's post-attention norm.
+    std::function<core::TensorValue(moe::MoePreparedGraph &, size_t, const core::TensorValue &)> prepared_feed_forward;
+    bool mixed_expert_backends = false;
+    // Only for untied tables. The alternate context must outlive the runtime.
+    core::ExecutionContext * embedding_execution = nullptr;
 };
 
 struct Qwen35DecoderForwardResult {
@@ -75,6 +89,9 @@ public:
     };
 
     std::unique_ptr<DecodeSession> create_decode_session(int64_t cache_steps);
+    // Owns separate attention and recurrent state. The execution context must
+    // outlive the session. Calls on one execution context are serialized.
+    std::unique_ptr<DecodeSession> create_independent_decode_session(int64_t cache_steps);
 
 private:
     class Impl;

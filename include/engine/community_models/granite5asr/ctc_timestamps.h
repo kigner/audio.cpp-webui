@@ -1,16 +1,16 @@
 #pragma once
 
+#include "engine/framework/decoders/word_timestamps.h"
 #include "engine/community_models/granite5asr/encoder.h"
 #include "engine/framework/decoders/ctc_host_decoder.h"
-#include "engine/framework/io/text.h"
 #include "engine/framework/runtime/session.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -129,8 +129,6 @@ inline int64_t ctc_frame_to_input_sample(
         static_cast<double>(model_sample_rate)));
 }
 
-// Currency marks and opening quotes belong to the word that follows. A period
-// or comma does not: its frames often run through the following pause.
 inline bool leading_symbol(uint32_t code) {
     if (code == '"' || code == '$' || code == '(' || code == '[' || code == '{') {
         return true;
@@ -140,64 +138,23 @@ inline bool leading_symbol(uint32_t code) {
         return true;
     }
     return (code >= 0x2018 && code <= 0x201F) ||
-        (code >= 0x20A0 && code <= 0x20CF) ||
+        text::currency_symbols_block.contains(code) ||
         (code >= 0x300C && code <= 0x300F);
 }
 
 // A piece that is only trailing punctuation is written onto the current word.
 // Its frames often run through the following pause, so they do not move the
 // word's end or enter its confidence. A leading symbol is ordinary word text.
-inline bool punctuation_only_piece(const std::string & text) {
-    bool saw_mark = false;
-    bool saw_leading = false;
-    size_t index = 0;
-    while (index < text.size()) {
-        const auto lead = static_cast<unsigned char>(text[index]);
-        uint32_t code = 0;
-        size_t width = 1;
-        if (lead < 0x80) {
-            code = lead;
-        } else if ((lead & 0xE0) == 0xC0 && index + 1 < text.size()) {
-            code = (lead & 0x1F) << 6 | (static_cast<unsigned char>(text[index + 1]) & 0x3F);
-            width = 2;
-        } else if ((lead & 0xF0) == 0xE0 && index + 2 < text.size()) {
-            code = (lead & 0x0F) << 12 |
-                (static_cast<unsigned char>(text[index + 1]) & 0x3F) << 6 |
-                (static_cast<unsigned char>(text[index + 2]) & 0x3F);
-            width = 3;
-        } else if ((lead & 0xF8) == 0xF0 && index + 3 < text.size()) {
-            code = (lead & 0x07) << 18 |
-                (static_cast<unsigned char>(text[index + 1]) & 0x3F) << 12 |
-                (static_cast<unsigned char>(text[index + 2]) & 0x3F) << 6 |
-                (static_cast<unsigned char>(text[index + 3]) & 0x3F);
-            width = 4;
-        } else {
-            return false;
-        }
-        index += width;
-        if (code == ' ' || code == '\t') {
-            continue;
-        }
-        const bool ascii_word = code < 128 &&
-            (std::isalnum(static_cast<unsigned char>(code)) || code == '\'');
-        const bool letter =
-            (code >= 0x00C0 && code <= 0x024F) ||
-            (code >= 0x3040 && code <= 0x30FF) ||
-            (code >= 0x3400 && code <= 0x9FFF) ||
-            (code >= 0xAC00 && code <= 0xD7AF) ||
-            (code >= 0xFF10 && code <= 0xFF19) ||
-            (code >= 0xFF21 && code <= 0xFF3A) ||
-            (code >= 0xFF41 && code <= 0xFF5A);
-        if (ascii_word || letter) {
-            return false;
-        }
-        if (leading_symbol(code)) {
-            saw_leading = true;
-            continue;
-        }
-        saw_mark = true;
+inline bool punctuation_only_piece(std::string_view piece) {
+    while (!piece.empty()) {
+        char32_t cp;
+        const auto width = text::try_decode_first(piece, cp);
+        if (!width || cp == '\'' || leading_symbol(cp)) return false;
+        if (cp < 128 ? text::is_ascii_alnum(cp) :
+            (text::is_unicode_letter(cp) || text::is_unicode_number(cp) || text::is_unicode_mark(cp))) return false;
+        piece.remove_prefix(width);
     }
-    return saw_mark && !saw_leading;
+    return true;
 }
 
 inline std::vector<runtime::WordTimestamp> words_from_decoded_ctc_pieces(
@@ -207,83 +164,21 @@ inline std::vector<runtime::WordTimestamp> words_from_decoded_ctc_pieces(
     int64_t max_end_sample,
     int64_t model_sample_rate,
     int64_t input_sample_rate) {
-    struct Acc {
-        std::string text;
-        int64_t start = 0;
-        int64_t end = 0;
-        double log_prob_sum = 0.0;
-        int64_t frames = 0;
-        bool open = false;
+    const auto sample = [&](int64_t frame) {
+        return sample_offset + ctc_frame_to_input_sample(frame, samples_per_frame, model_sample_rate, input_sample_rate);
     };
-    Acc current;
     std::vector<runtime::WordTimestamp> words;
-    auto flush = [&]() {
-        const auto text = engine::io::trim_ascii_whitespace(current.text);
-        if (!current.open || text.empty()) {
-            current.open = false;
-            return;
-        }
-        runtime::WordTimestamp word;
-        word.word = text;
-        word.span.start_sample = current.start;
-        word.span.end_sample = std::max(current.end, current.start + 1);
-        if (max_end_sample > 0 && word.span.end_sample > max_end_sample) {
-            word.span.end_sample = max_end_sample;
-        }
-        if (word.span.end_sample <= word.span.start_sample) {
-            word.span.end_sample = word.span.start_sample + 1;
-        }
-        float confidence = 0.f;
-        if (current.frames > 0 && std::isfinite(current.log_prob_sum)) {
-            double mean = std::exp(current.log_prob_sum / static_cast<double>(current.frames));
-            if (mean < 0.0) {
-                mean = 0.0;
-            }
-            if (mean > 1.0) {
-                mean = 1.0;
-            }
-            confidence = static_cast<float>(mean);
-        }
-        word.confidence = confidence;
-        words.push_back(std::move(word));
-        current.open = false;
-    };
-    for (const auto & piece : pieces) {
-        std::string decoded = piece.text;
-        const bool boundary = !decoded.empty() && decoded.front() == ' ';
-        if (boundary) {
-            flush();
-            size_t i = 0;
-            while (i < decoded.size() && decoded[i] == ' ') {
-                ++i;
-            }
-            decoded.erase(0, i);
-        }
-        if (decoded.empty()) {
-            continue;
-        }
-        if (punctuation_only_piece(decoded)) {
-            if (current.open) {
-                current.text += decoded;
-            } else if (!words.empty()) {
-                words.back().word += decoded;
-            }
-            continue;
-        }
-        const int64_t start = sample_offset + ctc_frame_to_input_sample(
-            piece.start_frame, samples_per_frame, model_sample_rate, input_sample_rate);
-        const int64_t end = sample_offset + ctc_frame_to_input_sample(
-            piece.end_frame, samples_per_frame, model_sample_rate, input_sample_rate);
-        if (!current.open) {
-            current = Acc{decoded, start, end, piece.log_prob_sum, piece.frames, true};
-        } else {
-            current.text += decoded;
-            current.end = end;
-            current.log_prob_sum += piece.log_prob_sum;
-            current.frames += piece.frames;
-        }
-    }
-    flush();
+    decoders::append_word_timestamps(words, pieces.size(), [&](size_t i) {
+        const auto & piece = pieces[i];
+        const auto role = punctuation_only_piece(piece.text)
+            ? decoders::PieceRole::UntimedPunctuation : decoders::PieceRole::Speech;
+        return decoders::WordPiece{piece.text, role, piece.log_prob_sum, piece.frames};
+    }, [&](size_t first, size_t last) {
+        const auto start = sample(pieces[first].start_frame);
+        auto end = sample(pieces[last].end_frame);
+        if (max_end_sample > 0) end = std::min(end, max_end_sample);
+        return runtime::TimeSpan{start, std::max(start + 1, end)};
+    });
     return words;
 }
 

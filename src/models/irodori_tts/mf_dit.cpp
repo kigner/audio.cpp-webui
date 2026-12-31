@@ -32,11 +32,11 @@ core::TensorValue build_irodori_meanflow_conditioning(
 
 std::vector<float> sample_irodori_meanflow(
     const IrodoriGenerationOptions &options, int64_t patched_steps,
-    int64_t patched_dim, bool mem_saver,
+    int64_t patched_dim, bool mem_saver, core::BackendType backend_type,
     modules::FlowSamplerSingleBranchDenoiserConfig denoiser) {
-  auto latent = sampling::generate_torch_cuda_randn(
+  auto latent = sampling::generate_torch_randn(
       static_cast<size_t>(patched_steps * patched_dim), options.seed,
-      sampling::TorchRandnPrecision::Float32);
+      backend_type);
 
   modules::FlowSamplerRuntimeConfig config;
   config.label = "Irodori-TTS MeanFlow";

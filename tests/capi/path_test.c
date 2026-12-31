@@ -35,6 +35,14 @@ static void test_log_callback(audiocpp_log_level level, const char * text, void 
     if (g_print_logs) fprintf(stderr, "%s\n", text);
 }
 
+static void test_stream_event_callback(const audiocpp_event * event, void * user_data) {
+    int * count = (int *)user_data;
+    (void)event;
+    if (count != NULL) {
+        (*count)++;
+    }
+}
+
 #define CHECK(cond, ...)                                         \
     do {                                                         \
         if (!(cond)) {                                           \
@@ -390,6 +398,46 @@ int main(int argc, char ** argv) {
     }
     if (session == NULL) { fprintf(stderr, "no session; aborting\n"); return 1; }
     CHECK(strlen(audiocpp_session_family(session)) > 0, "session reports no family");
+    CHECK(audiocpp_session_backend(NULL, NULL, NULL, NULL, NULL) == AUDIOCPP_ERR_INVALID_ARGUMENT,
+          "NULL session accepted by audiocpp_session_backend");
+    {
+        const char * resolved_backend = NULL;
+        const char * device_name = NULL;
+        const char * device_desc = NULL;
+        int resolved_device = -1;
+        CHECK_OK(audiocpp_session_backend(session, &resolved_backend, &resolved_device,
+                                          &device_name, &device_desc));
+        CHECK(resolved_backend != NULL && strlen(resolved_backend) > 0,
+              "session reports empty backend");
+        CHECK(resolved_device >= 0, "session reports negative device %d", resolved_device);
+        CHECK(device_name != NULL && device_desc != NULL,
+              "session backend returned NULL device string");
+        CHECK_OK(audiocpp_session_backend(session, NULL, NULL, NULL, NULL));
+    }
+    {
+        audiocpp_backend_config best_cfg;
+        audiocpp_session * best_session = NULL;
+        const char * resolved_backend = NULL;
+        const char * device_name = NULL;
+        const char * device_desc = NULL;
+        int resolved_device = -1;
+        best_cfg.backend = "best";
+        best_cfg.device = 0;
+        best_cfg.threads = 2;
+        CHECK_OK(audiocpp_session_create(model, "vad", "offline", &best_cfg, NULL, &best_session));
+        if (best_session != NULL) {
+            CHECK_OK(audiocpp_session_backend(best_session, &resolved_backend, &resolved_device,
+                                              &device_name, &device_desc));
+            CHECK(resolved_backend != NULL && strlen(resolved_backend) > 0,
+                  "best session reports empty backend");
+            CHECK(resolved_backend != NULL && strcmp(resolved_backend, "best") != 0,
+                  "best session did not resolve to a concrete backend");
+            CHECK(resolved_device >= 0, "best session reports negative device %d", resolved_device);
+            CHECK(device_name != NULL && device_desc != NULL,
+                  "best session backend returned NULL device string");
+            audiocpp_session_free(best_session);
+        }
+    }
 
     run_once(session, &clip, &first);
     run_once(session, &clip, &second);
@@ -505,6 +553,24 @@ int main(int argc, char ** argv) {
             /* A streaming session must refuse the offline entry point. */
             CHECK(audiocpp_session_run(stream, NULL, &stream_result) == AUDIOCPP_ERR_NOT_AVAILABLE,
                   "streaming session accepted an offline run");
+            CHECK(audiocpp_session_supports_batch(NULL) == 0,
+                  "NULL session claimed batch support");
+            CHECK(audiocpp_session_supports_batch(stream) == 0,
+                  "streaming session claimed batch support");
+            CHECK(audiocpp_session_run_batch(stream, NULL, 0, NULL) == AUDIOCPP_ERR_NOT_AVAILABLE,
+                  "streaming session accepted batch run");
+            /* Stream event callback registration and clearing. */
+            {
+                int cb_count = 0;
+                CHECK(audiocpp_stream_set_event_callback(NULL, test_stream_event_callback, &cb_count)
+                      == AUDIOCPP_ERR_INVALID_ARGUMENT,
+                      "NULL session accepted stream event callback");
+                CHECK(audiocpp_stream_set_event_callback(session, test_stream_event_callback, &cb_count)
+                      == AUDIOCPP_ERR_NOT_AVAILABLE,
+                      "offline session accepted stream event callback");
+                CHECK_OK(audiocpp_stream_set_event_callback(stream, test_stream_event_callback, &cb_count));
+                CHECK_OK(audiocpp_stream_set_event_callback(stream, NULL, NULL));
+            }
             CHECK_OK(audiocpp_stream_reset(stream));
             audiocpp_session_free(stream);
         }

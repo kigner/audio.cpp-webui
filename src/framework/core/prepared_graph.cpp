@@ -373,7 +373,13 @@ void PreparedGraph::release_buffers() {
         release_backend_graph_resources(execution_.backend(), entry->graph, true);
     }
     std::unordered_set<ggml_backend_buffer_t> buffers;
-    if (persistent_buffer_) buffers.insert(persistent_buffer_.get());
+    if (persistent_buffer_) {
+        // For split allocations, tensors reference the child buffers directly.
+        ggml_backend_buffer_t const * children;
+        const size_t count = ggml_backend_buffer_get_sub_buffers(persistent_buffer_.get(), &children);
+        if (count) buffers.insert(children, children + count);
+        else buffers.insert(persistent_buffer_.get());
+    }
     for (const auto * tensor : scratch_tensors_) if (tensor->buffer) buffers.insert(tensor->buffer);
     for (auto * context : {context_.get(), persistent_context_.get()}) {
         if (!context) continue;
@@ -456,6 +462,8 @@ void PreparedGraph::validate_graphs() const {
                 ++position;
             }
         }
+        // Scratch ownership can only conflict across graphs.
+        if (graphs_.size() == 1) continue;
         std::unordered_set<const ggml_tensor *> visited;
         std::vector<const ggml_tensor *> pending;
         for (int node = 0; node < ggml_graph_n_nodes(entry.graph); ++node)
@@ -496,13 +504,18 @@ void PreparedGraph::compute(GraphId id) {
     auto & entry = *graphs_.at(id);
     if (!scheduler_ && !entry.regions.empty()) {
         for (auto & segment : entry.segments) {
-            const auto status = segment->region ? segment->region->executor->compute()
-                : compute_graph(execution_, segment->graph, segment->plan, entry.label.c_str());
+            ggml_status status;
+            if (segment->region) {
+                status = should_refuse_dispatch(execution_.backend()) ? GGML_STATUS_ABORTED
+                    : segment->region->executor->compute();
+            } else {
+                status = compute_graph(execution_, segment->graph, segment->plan, entry.label.c_str());
+            }
             if (status != GGML_STATUS_SUCCESS) throw std::runtime_error(entry.label + " graph region execution failed");
         }
         return;
     }
-    const auto status = scheduler_ ? ggml_backend_sched_graph_compute(scheduler_.get(), entry.graph)
+    const auto status = scheduler_ ? compute_backend_sched_graph(scheduler_.get(), entry.graph)
         : compute_graph(execution_, entry.graph, entry.plan, entry.label.c_str());
     if (status != GGML_STATUS_SUCCESS)
         throw std::runtime_error(entry.label + " graph execution failed");

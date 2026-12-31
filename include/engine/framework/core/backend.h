@@ -5,11 +5,15 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace engine::core {
@@ -71,6 +75,25 @@ ResolvedBackendDevice resolve_backend_device(
 ResolvedBackendDevice resolve_backend_device(
     const std::string & query,
     std::optional<BackendType> backend_filter = std::nullopt);
+// Canonical --backend option label for a BackendType (e.g. "cpu", "cuda", "best").
+const char * backend_option_label(BackendType type) noexcept;
+// Resolves which device `BackendType::BestAvailable` ("best") selects,
+// mirroring ggml_backend_init_best() (first GPU, then IGPU, then CPU in GGML
+// registry order, ignoring ACCEL/META) without probing properties or creating
+// a backend context. Throws std::runtime_error if no GPU, IGPU, or CPU device
+// is present.
+ResolvedBackendDevice resolve_best_backend_device(const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_best_backend_device();
+// Resolves the concrete backend and device that `init_backend(config)` selects
+// without creating a backend context. Delegates to resolve_best_backend_device()
+// for BackendType::BestAvailable; for explicit backends, looks up the matching
+// (type, device) entry (using device 0 for default-impl CPU, matching
+// ggml_backend_init_by_type) and falls back to the canonical option label if no
+// enumerated device matches.
+ResolvedBackendDevice resolve_effective_backend_device(
+    const BackendConfig & config,
+    const std::vector<BackendDeviceInfo> & devices);
+ResolvedBackendDevice resolve_effective_backend_device(const BackendConfig & config);
 void print_backend_devices(std::ostream & out);
 // --list-devices --json: schema_version 1, documented in docs/usage.md.
 void print_backend_devices_json(std::ostream & out);
@@ -82,6 +105,7 @@ void print_backend_devices_json(std::ostream & out, const std::vector<BackendDev
 void ensure_backends_loaded();
 
 ggml_backend_t init_backend(const BackendConfig & config);
+void free_backend(ggml_backend_t backend);
 void set_backend_threads(ggml_backend_t backend, int threads);
 // The CPU backend's extra weight buffer types, in ggml's order of preference
 // (AMX and KleidiAI when built, then CPU_REPACK). Their weights are laid out
@@ -95,10 +119,78 @@ bool cpu_backend_has_feature(ggml_backend_t backend, const char * feature);
 // weight_buft_supported probe.
 bool buffer_type_supports_matmul_weight(
     ggml_backend_t backend, ggml_backend_buffer_type_t buffer_type, ggml_type type, int64_t ne0, int64_t ne1);
+
+// Probe MUL_MAT_ID with a [ne0, ne1, experts] bank in GGML order and
+// one F32 input vector per token, broadcast across the selected experts.
+bool buffer_type_supports_matmul_id_weight(
+    ggml_backend_t backend, ggml_backend_buffer_type_t buffer_type, ggml_type type,
+    int64_t ne0, int64_t ne1, int64_t experts, int64_t selected, int64_t tokens);
+
+enum class EmbeddingUsage { Lookup, TiedOutput };
+
+struct EmbeddingProbeConfig {
+    int64_t width = 0;  // Zero selects one block of the weight type.
+    int64_t vocab_size = 1;
+    int64_t tokens = 1;
+    EmbeddingUsage usage = EmbeddingUsage::Lookup;
+};
+
+// Metadata-only GET_ROWS check. TiedOutput also checks an F32-input projection
+// with the same weight. Supply the actual shape to check backend size limits.
+bool supports_embedding(ggml_backend_t backend, ggml_type type, EmbeddingProbeConfig config = {});
+
+// Metadata-only check for GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR on Metal with a
+// Q8_0 [in_features, out_features] weight and two F32 activation rows.
+bool supports_metal_q8_0_pair(ggml_backend_t backend, int64_t in_features, int64_t out_features);
+
 BackendType backend_type(ggml_backend_t backend);
 // Whether `buffer` lives on a device owned by the HIP (ROCm) registry.
 bool is_hip_buffer(ggml_backend_buffer_t buffer);
 bool is_host_backend(ggml_backend_t backend);
+
+struct BackendCancellationState;
+
+struct RunCancellationState {
+    std::atomic<uint64_t> run_id{0};
+    std::atomic<bool> run_active{false};
+    std::atomic<bool> cancellation_requested{false};
+    std::atomic<bool> run_stopped{false};
+    std::mutex backend_states_mutex;
+    std::unordered_map<ggml_backend_t, std::shared_ptr<BackendCancellationState>> backend_states;
+};
+
+struct BackendCancellationState {
+    std::mutex observing_runs_mutex;
+    std::unordered_map<uint64_t, std::weak_ptr<RunCancellationState>> observing_run_states;
+
+    bool observes_run_id(uint64_t run_id);
+    bool abort_if_all_observers_cancelled();
+};
+
+struct RunCancellationScope {
+    std::shared_ptr<RunCancellationState> run_state;
+    std::shared_ptr<RunCancellationState> previous_run_state;
+
+    RunCancellationScope() = default;
+    ~RunCancellationScope();
+    RunCancellationScope(RunCancellationScope && other) noexcept;
+    RunCancellationScope(const RunCancellationScope &) = delete;
+    RunCancellationScope & operator=(const RunCancellationScope &) = delete;
+};
+
+RunCancellationScope enter_cancellable_run_scope(
+    const std::shared_ptr<RunCancellationState> & run);
+void request_run_cancellation(const std::shared_ptr<RunCancellationState> & run);
+bool is_run_cancelled() noexcept;
+bool should_refuse_dispatch(ggml_backend_t backend);
+std::shared_ptr<BackendCancellationState> register_backend_cancellation_state(
+    ggml_backend_t backend);
+std::shared_ptr<BackendCancellationState> detach_backend_cancellation_state(
+    ggml_backend_t backend);
+void install_backend_cancellation_abort_hook(ggml_backend_t backend);
+std::shared_ptr<RunCancellationState> current_run_cancellation_state() noexcept;
+void set_thread_run_cancellation_state(std::shared_ptr<RunCancellationState> run);
+
 bool uses_host_graph_plan(BackendType type);
 bool uses_host_graph_plan(ggml_backend_t backend);
 bool requested_backend_uses_host_graph_plan(const BackendConfig & config);
@@ -133,6 +225,11 @@ ggml_status compute_backend_graph(
     ggml_backend_t backend,
     ggml_cgraph * graph,
     ggml_backend_graph_plan_t plan = nullptr,
+    const char * label = nullptr);
+ggml_status compute_backend_sched_graph(ggml_backend_sched_t sched, ggml_cgraph * graph);
+ggml_status compute_backend_graph_async(
+    ggml_backend_t backend,
+    ggml_cgraph * graph,
     const char * label = nullptr);
 
 struct HostGraphPlan {

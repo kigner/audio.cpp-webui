@@ -1,5 +1,5 @@
 #include "engine/community_models/inflect_v2/frontend.h"
-#include "engine/community_models/inflect_v2/runtime.h"
+#include "engine/framework/modules/speech_decoders/vits_runtime.h"
 #include "engine/community_models/inflect_v2/session.h"
 
 #include "test_assert.h"
@@ -13,8 +13,24 @@
 
 int main() try {
     using engine::models::inflect_v2::InflectV2Frontend;
-    using engine::models::inflect_v2::apply_inflect_v2_edge_fade;
+    using engine::modules::apply_vits_edge_fade;
 
+    engine::test::require_eq(
+        InflectV2Frontend::normalize("10:00-11:00 and 12:30 E.G., today."),
+        std::string("ten o clock-eleven o clock and twelve thirty for example, today."),
+        "clock separators and following abbreviation");
+    engine::test::require_eq(
+        InflectV2Frontend::normalize("Bring fruit, E.G., apples. I.E., we can leave."),
+        std::string("Bring fruit, for example, apples. that is, we can leave."),
+        "dotted abbreviations before initialisms");
+    engine::test::require_eq(
+        InflectV2Frontend::normalize("The U.S. team meets at 5 P.M. today."),
+        std::string("The U S team meets at five p m today."),
+        "initialisms before time normalization");
+    engine::test::require_eq(
+        InflectV2Frontend::normalize("When the train arrived... everyone on the platform began to cheer."),
+        std::string("When the train arrived. . . everyone on the platform began to cheer."),
+        "Inflect inserts a space after each adjacent punctuation mark");
     engine::test::require_eq(
         InflectV2Frontend::normalize(
             "Dr. Smith paid $12.50 on 3/4/2026 at 9:05 PM."),
@@ -37,6 +53,18 @@ int main() try {
         std::string(
             "en ay ess ay uses ar tee ex fifty ninety and you ess bee see."),
         "acronym and pronunciation override normalization");
+
+    engine::test::require_eq(
+        InflectV2Frontend::normalize("  “Hello”\u00a0\tworld ! "),
+        std::string("\"Hello\" world!"), "quotes and Unicode whitespace");
+
+    for (const std::string input : {"I saved the songs as MP3s.", "I have a B2B meeting.", "Book seats 12A and 12B."}) {
+        engine::test::require_eq(InflectV2Frontend::normalize(input), input, "alphanumeric identifiers");
+    }
+    engine::test::require_eq(
+        InflectV2Frontend::normalize("USD99, 10kg, 2 A and 2 B."),
+        std::string("USD99, 10kg, two A and two B."),
+        "units and identifiers remain literal");
 
     const std::string phoneme_golden =
         std::string("h") + "\xC9\x99" + "l" + "\xCB\x88" + "o" +
@@ -176,7 +204,7 @@ int main() try {
     }
 
     std::vector<float> samples(480, 1.0F);
-    apply_inflect_v2_edge_fade(samples, 24000);
+    apply_vits_edge_fade(samples, 24000);
     engine::test::require_eq(samples.front(), 0.0F, "fade-in starts at zero");
     engine::test::require_eq(samples[119], 1.0F, "fade-in reaches unity");
     engine::test::require_eq(samples[360], 1.0F, "fade-out starts at unity");

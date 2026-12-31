@@ -1,4 +1,6 @@
 #include "engine/models/moss_soundeffect/text_encoder.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/text/preparation.h"
 
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/core/constant_tensor_cache.h"
@@ -11,7 +13,6 @@
 #include <utf8proc.h>
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <regex>
@@ -72,7 +73,7 @@ std::string unescape_html(const std::string & text, bool strict) {
         }
         while (end < text.size() && end - i < (strict ? 24u : 32u)) {
             const unsigned char ch = text[end];
-            if (strict ? !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) :
+            if (strict ? !text::is_ascii_alnum(ch) :
                 (ch == '\t' || ch == '\n' || ch == '\f' || ch == ' ' || ch == '<' || ch == '&' || ch == '#' || ch == ';')) break;
             ++end;
         }
@@ -101,54 +102,40 @@ std::string unescape_html(const std::string & text, bool strict) {
 
 // NFKC is restricted to ftfy's width block, never applied to ordinary text.
 // The final whitespace pass is separate because upstream unescapes HTML twice *after* ftfy.
-std::string clean_unicode(const std::string & text, bool whitespace_only = false) {
+std::string clean_unicode(const std::string & text) {
     std::string out;
-    bool pending_space = false;
+    out.reserve(text.size());
     for (size_t i = 0; i < text.size();) {
         int32_t cp;
         const auto length = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(text.data() + i), text.size() - i, &cp);
         if (length < 0) throw std::runtime_error("MOSS text input must be valid UTF-8");
         i += static_cast<size_t>(length);
-        if (whitespace_only) {
-            const auto category = utf8proc_category(cp);
-            if ((cp >= 9 && cp <= 13) || cp == 0x85 || category == UTF8PROC_CATEGORY_ZS ||
-                category == UTF8PROC_CATEGORY_ZL || category == UTF8PROC_CATEGORY_ZP) {
-                pending_space = !out.empty(); continue;
+        if (cp >= 0x80 && cp <= 0x9f) cp = kC1[cp - 0x80];
+        const auto ligature = kLigatures.find(cp);
+        if (ligature != kLigatures.end()) { out += ligature->second; continue; }
+        if (cp == 0x2bc || (cp >= 0x2018 && cp <= 0x201b)) cp = '\'';
+        if (cp >= 0x201c && cp <= 0x201f) cp = '"';
+        if (cp == '\r') { if (i < text.size() && text[i] == '\n') ++i; cp = '\n'; }
+        if (cp == 0x2028 || cp == 0x2029) cp = '\n';
+        if (cp <= 8 || cp == 0xb || (cp >= 0xe && cp <= 0x1f) || cp == 0x7f ||
+            (cp >= 0x206a && cp <= 0x206f) || cp == 0xfeff || (cp >= 0xfff9 && cp <= 0xfffc)) continue;
+        if (cp == 0x3000) cp = ' ';
+        if (cp >= 0xff01 && cp < 0xfff0) {
+            int32_t width[32];
+            const auto count = utf8proc_decompose_char(cp, width, 32,
+                static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPAT | UTF8PROC_DECOMPOSE), nullptr);
+            if (count < 0 || count > 32) throw std::runtime_error("MOSS width normalization failed");
+            for (int j = 0; j < count; ++j) {
+                utf8proc_uint8_t bytes[4];
+                out.append(reinterpret_cast<char *>(bytes), utf8proc_encode_char(width[j], bytes));
             }
-            if (pending_space) { out += ' '; pending_space = false; }
-        } else {
-            if (cp >= 0x80 && cp <= 0x9f) cp = kC1[cp - 0x80];
-            const auto ligature = kLigatures.find(cp);
-            if (ligature != kLigatures.end()) { out += ligature->second; continue; }
-            if (cp == 0x2bc || (cp >= 0x2018 && cp <= 0x201b)) cp = '\'';
-            if (cp >= 0x201c && cp <= 0x201f) cp = '"';
-            if (cp == '\r') { if (i < text.size() && text[i] == '\n') ++i; cp = '\n'; }
-            if (cp == 0x2028 || cp == 0x2029) cp = '\n';
-            if (cp <= 8 || cp == 0xb || (cp >= 0xe && cp <= 0x1f) || cp == 0x7f ||
-                (cp >= 0x206a && cp <= 0x206f) || cp == 0xfeff || (cp >= 0xfff9 && cp <= 0xfffc)) continue;
-            if (cp == 0x3000) cp = ' ';
-            if (cp >= 0xff01 && cp < 0xfff0) {
-                int32_t width[32];
-                const auto count = utf8proc_decompose_char(cp, width, 32,
-                    static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPAT | UTF8PROC_DECOMPOSE), nullptr);
-                if (count < 0 || count > 32) throw std::runtime_error("MOSS width normalization failed");
-                for (int j = 0; j < count; ++j) {
-                    utf8proc_uint8_t bytes[4];
-                    out.append(reinterpret_cast<char *>(bytes), utf8proc_encode_char(width[j], bytes));
-                }
-                continue;
-            }
+            continue;
         }
         utf8proc_uint8_t bytes[4];
         out.append(reinterpret_cast<char *>(bytes), utf8proc_encode_char(cp, bytes));
     }
-    if (whitespace_only) return out;
-    utf8proc_uint8_t * normalized = nullptr;
-    const auto length = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t *>(out.data()), out.size(), &normalized,
-                                   static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
-    std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> owned(normalized, std::free);
-    if (length < 0) throw std::runtime_error(std::string("MOSS NFC normalization failed: ") + utf8proc_errmsg(length));
-    return std::string(reinterpret_cast<char *>(owned.get()), static_cast<size_t>(length));
+    namespace tn = engine::text::normalization;
+    return tn::normalize_unicode(out, tn::UnicodeForm::NFC);
 }
 
 std::string clean_prompt(const std::string & prompt) {
@@ -170,7 +157,9 @@ std::string clean_prompt(const std::string & prompt) {
         fixed += segment;
         start = end;
     }
-    return clean_unicode(unescape_html(unescape_html(fixed, false), false), true);
+    namespace prep = engine::text::normalization;
+    static const prep::PreparationOptions collapse{prep::UnicodeForm::Preserve, prep::Whitespace::Collapse};
+    return prep::prepare_text(unescape_html(unescape_html(fixed, false), false), collapse);
 }
 }  // namespace
 

@@ -54,6 +54,13 @@
         "description": "Attach the raw 10 ms speaker-activity timeline as the speaker_probabilities.safetensors artifact (F32 [frames, speakers] plus streaming-geometry metadata), the input for nemotron_asr speaker tagging.",
         "required": false,
         "default": false
+      },
+      {
+        "name": "return_speaker_embeddings",
+        "type": "bool",
+        "description": "Attach the per-encoder-frame speaker vectors as speaker_embeddings.safetensors (F32 [frames, embedding_dim] plus the encoder hop and streaming geometry in __metadata__). Offline mode; ignored in streaming mode.",
+        "required": false,
+        "default": false
       }
     ],
     "session": [
@@ -119,12 +126,20 @@
         "default": "auto"
       },
       {
+        "name": "pre_encode_block_frames",
+        "type": "int",
+        "description": "Offline feature and pre-encode block size in 80 ms encoder frames; 0 processes the whole input at once.",
+        "required": false,
+        "min": 0,
+        "default": 0
+      },
+      {
         "name": "graph_arena_mb",
         "type": "int",
         "description": "Inference graph arena size in MiB.",
         "required": false,
         "min": 1,
-        "default": 1024
+        "default": 64
       },
       {
         "name": "weight_context_mb",
@@ -132,7 +147,14 @@
         "description": "Weight context size in MiB.",
         "required": false,
         "min": 1,
-        "default": 1024
+        "default": 8
+      },
+      {
+        "name": "cpu_repack",
+        "type": "bool",
+        "description": "Repack eligible offline CPU linear weights for GGML matmul kernels. Can change rounding. Ignored for AMX buffers, streaming and non-CPU backends.",
+        "required": false,
+        "default": false
       },
       {
         "name": "weight_type",

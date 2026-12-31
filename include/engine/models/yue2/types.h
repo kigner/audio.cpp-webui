@@ -40,6 +40,11 @@ struct Yue2VAEConfig {
     int64_t downsampling_ratio = 1920;
     int64_t decode_core_frames = 1024;
     int64_t decode_halo_frames = 16;
+    int64_t decoder_pre_units = 0;
+    int64_t decoder_extra_units = 0;
+    std::vector<int64_t> decoder_output_padding;
+    int64_t decode_output_offset = -64;
+    bool use_u1 = false;
 };
 
 struct Yue2SamplingConfig {
@@ -84,10 +89,12 @@ struct Yue2Request {
     Yue2StopAfter stop_after = Yue2StopAfter::Audio;
     std::string abc;
     std::vector<int32_t> semantic_prefix;
+    std::vector<int32_t> semantic_codes;
     std::vector<float> nar_noise;
     bool export_semantic = false;
     uint64_t seed = 1234;
     float cfg_scale = -1.0F;
+    float lyrics_guidance_scale = -1.0F;
     Yue2GenerationConfig generation;
 };
 

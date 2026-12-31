@@ -181,6 +181,13 @@ void HiggsAudioSTTSession::prepare(const runtime::SessionPreparationRequest & re
 }
 
 runtime::TaskResult HiggsAudioSTTSession::run(const runtime::TaskRequest & request) {
+    const auto wall_start = Clock::now();
+    auto result = run_offline_request(request);
+    debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start));
+    return result;
+}
+
+runtime::TaskResult HiggsAudioSTTSession::run_offline_request(const runtime::TaskRequest & request) {
     require_prepared("Higgs Audio STT run()");
     auto normalized_request = request;
     normalized_request.options = normalize_request_options(request.options);
@@ -308,7 +315,9 @@ runtime::TaskResult HiggsAudioSTTSession::run_single(const HiggsAudioSTTRequest 
     debug::timing_log_scalar("higgs_audio_stt.audio_encoder_ms", engine::debug::elapsed_ms(encoder_start, encoder_end));
     debug::timing_log_scalar("higgs_audio_stt.text_decoder_ms", engine::debug::elapsed_ms(text_decoder_start, text_decoder_end));
     debug::timing_log_scalar("higgs_audio_stt.postprocess_ms", engine::debug::elapsed_ms(postprocess_start, postprocess_end));
-    debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
+    if (task_.mode == runtime::RunMode::Streaming) {
+        debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start, Clock::now()));
+    }
     debug::trace_log_scalar("higgs_audio_stt.prompt_tokens", prompt.input_ids.size());
     debug::trace_log_scalar("higgs_audio_stt.audio_chunks", features.chunks);
     debug::trace_log_scalar("higgs_audio_stt.audio_frames", features.frames);
@@ -327,18 +336,18 @@ std::vector<HiggsAudioSTTSession::AudioChunkPlan> HiggsAudioSTTSession::audio_ch
     }
     if (mode == engine::audio::AudioChunkMode::QuietEnergy ||
         mode == engine::audio::AudioChunkMode::Vad) {
-        throw std::runtime_error("Higgs Audio STT supports audio_chunk_mode=auto, fixed, or none");
+        throw runtime::InvalidRequestError("Higgs Audio STT supports audio_chunk_mode=auto, fixed, or none");
     }
     const auto & audio = *request.audio_input;
     const int64_t frames = audio_frame_count(audio);
     const auto seconds = engine::audio::parse_audio_chunk_seconds_override(request.options).value_or(4.0F);
     if (!(seconds > 0.0F)) {
-        throw std::runtime_error("Higgs Audio STT audio_chunk_duration_sec must be positive");
+        throw runtime::InvalidRequestError("Higgs Audio STT audio_chunk_duration_sec must be positive");
     }
     const int64_t samples = static_cast<int64_t>(
         std::llround(static_cast<double>(seconds) * static_cast<double>(audio.sample_rate)));
     if (samples <= 0) {
-        throw std::runtime_error("Higgs Audio STT audio_chunk_duration_sec produced an empty chunk");
+        throw runtime::InvalidRequestError("Higgs Audio STT audio_chunk_duration_sec produced an empty chunk");
     }
     const auto chunks = engine::audio::plan_audio_chunks(
         frames,
@@ -379,7 +388,7 @@ HiggsAudioSTTRequest HiggsAudioSTTSession::make_request(const runtime::TaskReque
     if (const auto value = runtime::parse_int_option(request.options, {"max_tokens"})) {
         out.generation.max_new_tokens = *value;
         if (out.generation.max_new_tokens <= 0) {
-            throw std::runtime_error("Higgs Audio STT max_tokens must be positive");
+            throw runtime::InvalidRequestError("Higgs Audio STT max_tokens must be positive");
         }
     }
     if (const auto value = runtime::find_option(request.options, {"enable_thinking"})) {

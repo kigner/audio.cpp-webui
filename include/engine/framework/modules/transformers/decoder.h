@@ -6,6 +6,7 @@
 #include "engine/framework/modules/norm_modules.h"
 #include "engine/framework/modules/positional_modules.h"
 
+#include <array>
 #include <optional>
 #include <vector>
 
@@ -87,6 +88,8 @@ struct DecoderAttentionPolicy {
     // Return the prefix+new K/V concatenation the attention already built. Off
     // by default: callers that feed it back would otherwise rebuild it.
     bool prefix_state_returns_full_kv = false;
+    // Apply FATTN_KQ_MAX_OFFSET in Vulkan scalar/CM1 Flash Attention to raise FP16 numerator headroom.
+    bool vulkan_kq_max_offset = false;
 };
 
 struct DecoderStaticCachePolicy {
@@ -96,12 +99,22 @@ struct DecoderStaticCachePolicy {
 
 struct DecoderMLPPolicy {
     DecoderMLPMode mode = DecoderMLPMode::Exact;
+    // Preserve large SwiGLU activations when projecting from F32 into Q4_0 weights.
+    bool vulkan_q4_0_down_f32_input = false;
+};
+
+struct DecoderProjectionPolicy {
+    // Apply GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR to QKV, attention output,
+    // and MLP projections during graph construction. Callers own the per-backend
+    // eligibility probe and shape policy.
+    bool metal_q8_0_pair_lowering = false;
 };
 
 struct DecoderRuntimePolicy {
     DecoderAttentionPolicy attention;
     DecoderStaticCachePolicy static_cache;
     DecoderMLPPolicy mlp;
+    DecoderProjectionPolicy projection;
 };
 
 struct DecoderLayerConfig {
@@ -149,6 +162,8 @@ struct DecoderLayerWeights {
     // Optional per-frequency RoPE divisors (head_dim / 2), used by Llama-3
     // scaling and compatible checkpoints.
     std::optional<core::TensorValue> rope_frequency_factors;
+    // Input factors for separate Q, K, V and output projections.
+    std::array<std::optional<core::TensorValue>, 4> attention_input_factors{};
 };
 
 struct DecoderLayerOutputs {
@@ -206,9 +221,27 @@ public:
         const core::TensorValue & cache_slot,
         const core::TensorValue & attention_mask) const;
 
+    // Builds only the static-cache write for a layer whose hidden output has
+    // no consumer, expanding the cache update tensors into the graph.
+    void build_with_static_cache_write_only(
+        core::ModuleBuildContext & ctx,
+        ggml_cgraph * graph,
+        const core::TensorValue & input,
+        const core::TensorValue & positions,
+        const DecoderLayerWeights & weights,
+        const core::TensorValue & cache_key,
+        const core::TensorValue & cache_value,
+        const std::optional<core::TensorValue> & cache_slot) const;
+
     static const core::ModuleSchema & static_schema() noexcept;
 
 private:
+    enum class StaticCacheBuildMode {
+        Tail,
+        Block,
+        WriteOnly,
+    };
+
     DecoderLayerOutputs build_static_cache_impl(
         core::ModuleBuildContext & ctx,
         ggml_cgraph * graph,
@@ -218,8 +251,8 @@ private:
         const core::TensorValue & cache_key,
         const core::TensorValue & cache_value,
         const std::optional<core::TensorValue> & cache_slot,
-        const core::TensorValue & attention_mask,
-        bool block) const;
+        const core::TensorValue * attention_mask,
+        StaticCacheBuildMode mode) const;
     DecoderLayerConfig config_;
 };
 

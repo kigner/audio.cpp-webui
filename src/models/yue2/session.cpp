@@ -142,7 +142,11 @@ std::filesystem::path resolve_component_gguf_path(
     if (relative.is_absolute()) {
         throw std::runtime_error(std::string(option_name) + " must be relative to the Yue2 model root");
     }
-    const auto path = assets.model_root / relative;
+    // Standalone packages extract sidecars to a temporary directory. Resolve
+    // external decoder packages beside the original GGUF instead.
+    const auto root = assets.vae_weights && option_name == "yue2.vae_gguf"
+        ? assets.vae_weights->source_path().parent_path() : assets.model_root;
+    const auto path = root / relative;
     if (!engine::io::is_existing_file(path)) {
         throw std::runtime_error(std::string(option_name) + " file does not exist: " + path.string());
     }
@@ -168,7 +172,10 @@ void validate_component_anchors(const Yue2Assets & assets) {
         {assets.config.model.attention_heads * assets.config.model.head_dim, assets.config.model.hidden_size});
     assets::require_tensor_shape(source, "vae2llm.weight", {assets.config.model.hidden_size, assets.config.model.latent_dim});
     assets::require_tensor_shape(source, "llm2vae.weight", {assets.config.model.latent_dim, assets.config.model.hidden_size});
-    if (assets.vae_weights->has_tensor("decoder.layers.0.weight")) {
+    if (assets.config.vae.use_u1) {
+        assets::require_tensor_shape(*assets.vae_weights, "upscaler.inp.weight", {384, 64, 3});
+        assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight", {2048, 128, 13});
+    } else if (assets.vae_weights->has_tensor("decoder.layers.0.weight")) {
         assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight", {2048, 64, 7});
     } else {
         assets::require_tensor_shape(*assets.vae_weights, "decoder.layers.0.weight_g", {2048, 1, 1});
@@ -181,14 +188,20 @@ std::shared_ptr<const Yue2Assets> select_component_assets(
     auto selected = std::make_shared<Yue2Assets>(*base);
     const std::string model_gguf =
         runtime::find_option(options, {"yue2.model_gguf"}).value_or("yue2-3b-q8_0.gguf");
-    selected->model_weights = assets::open_tensor_source(
-        resolve_component_gguf_path(*base, "yue2.model_gguf", model_gguf),
-        "model_weights");
+    if (!selected->model_weights || runtime::find_option(options, {"yue2.model_gguf"})) {
+        selected->model_weights = assets::open_tensor_source(
+            resolve_component_gguf_path(*base, "yue2.model_gguf", model_gguf), "model_weights");
+    }
     const std::string vae_gguf =
         runtime::find_option(options, {"yue2.vae_gguf"}).value_or("yue2-vae-f16.gguf");
-    selected->vae_weights = assets::open_tensor_source(
-        resolve_component_gguf_path(*base, "yue2.vae_gguf", vae_gguf),
-        "vae_weights");
+    if (!selected->vae_weights || runtime::find_option(options, {"yue2.vae_gguf"})) {
+        const auto vae_path = resolve_component_gguf_path(*base, "yue2.vae_gguf", vae_gguf);
+        selected->vae_weights = assets::open_tensor_source(vae_path, "vae_weights");
+        const auto vae_config = vae_path.parent_path() / "sidecars" / "yue2-vae-config.json";
+        if (engine::io::is_existing_file(vae_config)) {
+            selected->config.vae = load_yue2_vae_config(vae_config);
+        }
+    }
     validate_component_anchors(*selected);
     auto adapter_path = std::filesystem::u8path(runtime::find_option(options, {"yue2.ar_lora"}).value_or(""));
     auto nar_adapter_path = std::filesystem::u8path(runtime::find_option(options, {"yue2.nar_lora"}).value_or(""));
@@ -261,7 +274,10 @@ runtime::ModelCliInterface yue2_cli_interface() {
         {"stop_after", "abc|semantic|audio", "Last stage to run. abc writes the generated score only; semantic also writes the semantic token export; audio renders the full song. Default: audio.", false, "audio"},
         {"seed", "int", "Generation seed. Must be nonnegative and less than 2^63. Default: 1234.", false, "1234", "0"},
         {"guidance_scale", "float", "Semantic classifier-free guidance scale. Default follows the upstream route defaults. Omitted defaults to 1.01 with cot=off, otherwise 1.0.", false, std::nullopt, "0", "20"},
+        {"lyrics_guidance_scale", "float", "Separate lyrics guidance; omitted or equal to guidance_scale keeps single guidance.", false, std::nullopt, "0", "20"},
         {"num_inference_steps", "int", "NAR midpoint ODE steps. Default: 8.", false, "8", "1"},
+        {"semantic_codes", "string", "Complete JSON array of semantic codec indices to render."},
+        {"semantic_codes_file", "string", "Path to a complete JSON array of semantic codec indices."},
         {"semantic_prefix", "string", "JSON array of semantic codec indices to force as the start of the music stream."},
         {"semantic_prefix_file", "string", "Path to a JSON array of semantic codec indices to force as the start of the music stream."},
         {"nar_noise_file", "string", "Path to a raw float32 noise file for NAR generation, shaped [frames,64]."},
@@ -442,7 +458,9 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_yue2_loader() {
                 for (const auto & file : package.files) {
                     if (file.extension() != ".gguf") continue;
                     const auto name = file.filename().string();
-                    if (name.rfind("yue2-3b-", 0) == 0) {
+                    if (name.rfind("yue2-rs-ftw-4.6b-", 0) == 0) {
+                        out.model_path = package.root / file;
+                    } else if (name.rfind("yue2-3b-", 0) == 0) {
                         out.session_options.emplace("yue2.model_gguf", file.generic_string());
                     } else if (name.rfind("yue2-vae-", 0) == 0) {
                         out.session_options.emplace("yue2.vae_gguf", file.generic_string());

@@ -1,5 +1,6 @@
 # Optional backend and extended integration tests.
 # Included only when ENGINE_BUILD_EXTENDED_TESTS is enabled.
+
 if (ENGINE_ENABLE_ANE)
     add_engine_test(ane_engine_test tests/unittests/test_ane_engine.cpp)
     set_tests_properties(ane_engine_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
@@ -45,6 +46,8 @@ add_engine_test(conv_transpose_fast_path_test tests/unittests/test_conv_transpos
 
 # cuda
 if (ENGINE_ENABLE_CUDA)
+    add_engine_test(cuda_implicit_conv3d_test tests/unittests/test_cuda_implicit_conv3d.cpp)
+    set_tests_properties(cuda_implicit_conv3d_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(cuda_conv_transpose_1d_test tests/unittests/test_cuda_conv_transpose_1d.cu)
     set_target_properties(cuda_conv_transpose_1d_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     target_compile_options(cuda_conv_transpose_1d_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>)
@@ -99,6 +102,11 @@ if (ENGINE_ENABLE_METAL)
     add_test(NAME metal_f32_matmul_test COMMAND metal_f32_matmul_test)
     set_tests_properties(metal_f32_matmul_test PROPERTIES
         SKIP_RETURN_CODE 77 LABELS "extended;metal")
+    add_executable(metal_fp8_e4m3_test tests/unittests/test_metal_fp8_e4m3.cpp)
+    target_link_libraries(metal_fp8_e4m3_test PRIVATE ggml ggml-metal)
+    add_test(NAME metal_fp8_e4m3_test COMMAND metal_fp8_e4m3_test)
+    set_tests_properties(metal_fp8_e4m3_test PROPERTIES
+        SKIP_RETURN_CODE 77 LABELS "extended;metal")
     add_executable(metal_im2col_3d_test tests/unittests/test_metal_im2col_3d.cpp)
     target_link_libraries(metal_im2col_3d_test PRIVATE ggml ggml-metal)
     add_test(NAME metal_im2col_3d_test COMMAND metal_im2col_3d_test)
@@ -135,6 +143,13 @@ if (AUDIOCPP_BUILD_NATIVE_MODEL_MANAGER)
     target_link_libraries(package_manager_http_test PRIVATE
         Threads::Threads audiocpp_package_manager audiocpp_cpp_httplib)
     add_test(NAME package_manager_http_test COMMAND package_manager_http_test)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME package_manager_shared_files_test
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/unittests/test_package_manager_shared_files.py"
+                $<TARGET_FILE:audiocpp_model_manager>)
+    endif()
     add_executable(package_manager_modelscope_test
         tests/unittests/test_package_manager_modelscope.cpp
     )
@@ -271,15 +286,26 @@ target_include_directories(streaming_audio_input_test PRIVATE ${CMAKE_CURRENT_SO
 add_test(NAME streaming_audio_input_test COMMAND streaming_audio_input_test)
 
 # test-backend-ops
-if (ENGINE_ENABLE_WEBGPU OR ENGINE_ENABLE_CUDA)
+if (GGML_CPU OR ENGINE_ENABLE_WEBGPU OR ENGINE_ENABLE_CUDA)
     add_executable(test-backend-ops external/ggml/tests/test-backend-ops.cpp)
     target_link_libraries(test-backend-ops PRIVATE ggml Threads::Threads)
+    if (GGML_CPU_HAS_OPTIMIZED_V1)
+        target_compile_definitions(test-backend-ops PRIVATE GGML_CPU_OPTIMIZED_V1_SUPPORTED)
+    endif()
     if (NOT ENGINE_ENABLE_WEBGPU)
         set_target_properties(test-backend-ops PROPERTIES EXCLUDE_FROM_ALL TRUE)
     endif()
 endif()
 
-# vulkan_ssm_mamba1
+if (ENGINE_ENABLE_VULKAN AND NOT GGML_BACKEND_DL)
+    add_executable(vulkan_q4_f32_test tests/unittests/test_vulkan_q4_f32.cpp)
+    target_include_directories(vulkan_q4_f32_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external/ggml/src/ggml-vulkan)
+    target_link_libraries(vulkan_q4_f32_test PRIVATE ggml ggml-vulkan)
+    add_test(NAME vulkan_q4_f32_test COMMAND vulkan_q4_f32_test)
+    set_tests_properties(vulkan_q4_f32_test PROPERTIES LABELS "extended;vulkan" SKIP_RETURN_CODE 77)
+endif()
+
+# vulkan
 if (ENGINE_ENABLE_VULKAN)
     add_executable(vulkan_ssm_mamba1_test tests/unittests/test_ssm_mamba1.cpp app/cli/args.cpp)
     target_link_libraries(vulkan_ssm_mamba1_test PRIVATE engine_runtime ggml)
@@ -287,4 +313,13 @@ if (ENGINE_ENABLE_VULKAN)
     add_test(NAME vulkan_ssm_mamba1_test COMMAND vulkan_ssm_mamba1_test --backend vulkan --log
         --log-file "${CMAKE_CURRENT_BINARY_DIR}/ssm-mamba1-vulkan.log")
     set_tests_properties(vulkan_ssm_mamba1_test PROPERTIES LABELS "extended;vulkan" SKIP_RETURN_CODE 77)
+    add_executable(vulkan_tq2_1_test tests/unittests/test_vulkan_tq2_1.cpp)
+    target_include_directories(vulkan_tq2_1_test PRIVATE external/ggml/src)
+    target_link_libraries(vulkan_tq2_1_test PRIVATE ggml)
+    add_test(NAME vulkan_tq2_1_test COMMAND vulkan_tq2_1_test)
+    set_tests_properties(vulkan_tq2_1_test PROPERTIES LABELS "extended;vulkan" SKIP_RETURN_CODE 77)
+    add_executable(vulkan_fa_overflow_test tests/unittests/test_vulkan_fa_overflow.cpp)
+    target_link_libraries(vulkan_fa_overflow_test PRIVATE ggml)
+    add_test(NAME vulkan_fa_overflow_test COMMAND vulkan_fa_overflow_test)
+    set_tests_properties(vulkan_fa_overflow_test PROPERTIES LABELS "extended;vulkan" SKIP_RETURN_CODE 77)
 endif()

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "busy_guard.h"
+#include "client_disconnect.h"
+#include "cors.h"
 #include "model_memory.h"
 #include "server_protocol.h"
 
@@ -44,16 +46,18 @@ struct RequestDispatcher {
       } else if (request.method == "GET" && request.path == "/favicon.ico") {
         response.status = 204;
         response.content_type = "image/x-icon";
+      } else if (request.method == "GET" && request.path == "/openapi.json") {
+        response = openapi_response();
       } else if (request.method == "GET" && request.path == "/health") {
         response = state.handle_health();
       } else if (request.method == "GET" && request.path == "/v1/models") {
-        const auto include_session_options =
-            query_param(request.query, "include_session_options");
-        const auto include_params =
-            query_param(request.query, "include_params");
+        const auto enabled = [&](const char *name) {
+            const auto value = query_param(request.query, name);
+            return value == "true" || value == "1";
+        };
         response = json_response(state.models_json(
-            include_session_options == "true" || include_session_options == "1",
-            include_params == "true" || include_params == "1"));
+            enabled("include_session_options"), enabled("include_params"),
+            enabled("include_session_params"), enabled("include_spec")));
       } else if (request.method == "GET" &&
                  request.path == "/v1/audio/voices") {
         response = state.handle_voices(request);
@@ -136,6 +140,12 @@ struct RequestDispatcher {
       else if (request.method == "POST" &&
                request.path == "/v1/audio/transcriptions/live") {
         response = state.handle_transcription_live(request);
+      }
+      // The live counterpart of /v1/audio/transcriptions/details: the same SSE
+      // shape plus the richer events, while the plain live route stays as it is.
+      else if (request.method == "POST" &&
+               request.path == "/v1/audio/transcriptions/live/details") {
+        response = state.handle_transcription_live(request, /*detail=*/true);
       } else if (request.method == "POST" && request.path == "/v1/tasks/run") {
         response = state.handle_generic_run(request.body);
       } else if (request.method == "POST" &&
@@ -177,6 +187,9 @@ struct RequestDispatcher {
       // stream body, after headers are sent, so there it becomes a stream error
       // event instead.)
       response = error_response(503, ex.what(), "server_busy");
+    } catch (const ClientDisconnectedError &ex) {
+      // Only a client that half-closed its connection can still read this.
+      response = error_response(499, ex.what(), "client_disconnected");
     } catch (const std::exception &ex) {
       if (allowed_origin.empty()) {
         throw;
@@ -188,6 +201,9 @@ struct RequestDispatcher {
             std::string("[SERVER_HTTP_DEBUG] http.error ") + ex.what());
       }
       response = error_response(500, ex.what(), "server_error");
+    }
+    if (state.cors_enabled()) {
+      append_vary_origin(response.headers);
     }
     if (!allowed_origin.empty()) {
       response.headers["Access-Control-Allow-Origin"] = allowed_origin;

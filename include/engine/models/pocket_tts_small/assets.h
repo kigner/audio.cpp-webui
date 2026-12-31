@@ -13,6 +13,7 @@
 #include "engine/framework/modules/transformers/transformer_blocks.h"
 #include "engine/framework/runtime/kv_cache.h"
 #include "engine/framework/runtime/session.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/framework/tokenizers/sentencepiece.h"
 #include "ggml-backend.h"
 
@@ -110,7 +111,7 @@ struct ModelConfig {
     int64_t flow_condition_dim = 0;
     int min_eos_steps = 0;
     int fade_in_samples = 0;
-    std::vector<std::pair<std::string, std::string>> replace_characters;
+    std::vector<text::CodepointReplacement> replace_characters;
     codecs::MimiLatentDecoderConfig decoder;
 
 };
@@ -173,20 +174,6 @@ struct FlowWeights {
     core::TensorValue speaker_proj_weight;
 };
 
-struct MimiEncoderWeights {
-    modules::StreamingConv1dWeights input_conv;
-    ResidualBlockWeights block0;
-    modules::StreamingConv1dWeights downsample0;
-    ResidualBlockWeights block1;
-    modules::StreamingConv1dWeights downsample1;
-    ResidualBlockWeights block2;
-    modules::StreamingConv1dWeights downsample2;
-    modules::StreamingConv1dWeights output_conv;
-    std::vector<TransformerLayerWeights> transformer_layers;
-    modules::StreamingConv1dWeights downsample_conv;
-};
-
-
 struct BackendWeights {
     core::BackendType backend_type = core::BackendType::Cpu;
     bool has_mimi_encoder = true;
@@ -194,7 +181,7 @@ struct BackendWeights {
     std::shared_ptr<core::BackendWeightStore> mimi_encoder_store;
     HostWeights host;
     FlowWeights flow;
-    MimiEncoderWeights mimi_encoder;
+    codecs::MimiCodecEncoderWeights mimi_encoder;
     codecs::MimiLatentDecoderWeights mimi_decoder;
 };
 

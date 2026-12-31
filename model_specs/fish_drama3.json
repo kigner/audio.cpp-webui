@@ -31,6 +31,12 @@
   "options": {
     "request": [
       {
+        "name": "lora_id",
+        "type": "string",
+        "description": "SHA-256 of the Drama 3 tower adapter descriptor in lora_root. Omit to use the session default.",
+        "required": false
+      },
+      {
         "name": "encode_reference_only",
         "type": "bool",
         "description": "Prepare reference VQ codes without generating speech. Use the task API to receive drama3_reference_v1 acoustic-token artifacts.",
@@ -74,6 +80,20 @@
         "required": false,
         "min": 1,
         "default": 1024
+      },
+      {
+        "name": "duration_sec",
+        "type": "float",
+        "description": "Exact target output duration in seconds for offline generation, limited by fish_drama3.duration_limit_sec. The complete take is generated to EOS, then pitch-preservingly time-compressed when longer than the target or padded with silence when shorter; speech is never truncated mid-utterance. Targets that require more than 4x time compression are rejected.",
+        "required": false,
+        "min": 0
+      },
+      {
+        "name": "postprocess_output",
+        "type": "bool",
+        "description": "Trim leading/trailing silence and apply short edge fades to offline output; default false. Streaming chunk events are not postprocessed.",
+        "required": false,
+        "default": false
       },
       {
         "name": "text_chunk_size",
@@ -132,6 +152,35 @@
       }
     ],
     "session": [
+      {
+        "name": "lora",
+        "type": "path",
+        "description": "Directory containing a fixed tower adapter for this session. Mutually exclusive with lora_root.",
+        "required": false
+      },
+      {
+        "name": "lora_scale",
+        "type": "float",
+        "description": "Multiplier for the tower adapter's alpha/r scaling.",
+        "required": false,
+        "min": 0,
+        "default": 1.0
+      },
+      {
+        "name": "lora_root",
+        "type": "path",
+        "description": "Trusted directory for per-request tower adapters in streaming sessions. Mutually exclusive with lora.",
+        "required": false
+      },
+      {
+        "name": "lora_max_rank",
+        "type": "int",
+        "description": "Maximum accepted rank. With lora_root this sets the size of the reusable adapter buffers.",
+        "required": false,
+        "min": 1,
+        "max": 64,
+        "default": 64
+      },
       {
         "name": "perf_mode",
         "type": "enum",
@@ -196,6 +245,21 @@
         "default": 4
       },
       {
+        "name": "codec_window_frames",
+        "type": "int",
+        "description": "Offline codec decode window in frames. Bounds codec device memory by the window instead of the generation length and keeps the window graph for the next take. 0 (the default) decodes the whole generation in one graph. Try 32 where the whole decode does not fit on the device.",
+        "required": false,
+        "min": 0,
+        "default": 0
+      },
+      {
+        "name": "codec_overlap",
+        "type": "bool",
+        "description": "With an offline codec window, decode each window on a worker while the AR model generates, so only the last window is decoded after generation.",
+        "required": false,
+        "default": false
+      },
+      {
         "name": "reuse_prefill",
         "type": "bool",
         "description": "Reuse the most recent complete tokenized prompt and its prefill state in an offline session with resident experts.",
@@ -254,6 +318,14 @@
         "default": false
       },
       {
+        "name": "duration_limit_sec",
+        "type": "int",
+        "description": "Maximum explicit offline duration_sec in seconds. Does not limit generation without a duration target.",
+        "required": false,
+        "min": 1,
+        "default": 12000
+      },
+      {
         "name": "context_length",
         "type": "int",
         "description": "Cache capacity for prompt plus generated frames; includes references and history.",
@@ -269,6 +341,13 @@
         "min": 0,
         "max": 40,
         "default": 4
+      },
+      {
+        "name": "cpu_expert_mmap",
+        "type": "bool",
+        "description": "Resident CPU expert layers read their native expert banks from the GGUF's read-only mapping instead of copying them into memory: no anonymous RAM for the banks and no copy at load. The first tokens may fault pages in when the file is not cached. Default false.",
+        "required": false,
+        "default": false
       },
       {
         "name": "disk_experts",
@@ -315,6 +394,12 @@
         "description": "Use BF16 reference-encoder arithmetic on CUDA with F16/BF16 codec weights; default true. Decoding is unchanged.",
         "required": false,
         "default": true
+      },
+      {
+        "name": "codec_fused_snake",
+        "type": "bool",
+        "description": "Load the codec decoder's snakes with 1/alpha, so CUDA fuses each snake into one kernel; the audio differs from the division by rounding only. Default true on CUDA, false on other backends.",
+        "required": false
       },
       {
         "name": "codec_encoder_chunk_samples",

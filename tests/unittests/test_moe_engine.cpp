@@ -1,4 +1,6 @@
+#include "test_cpu_threads.h"
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/assets/weight_adapter.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/core/prepared_graph.h"
 #include "engine/framework/debug/trace.h"
@@ -134,7 +136,10 @@ void compare(core::ExecutionContext & execution, const assets::TensorSource & so
     const bool primary_resident = config.residency == moe::Residency::Resident &&
         (core::is_host_backend(execution.backend()) ||
          std::find(config.cpu_layers.begin(), config.cpu_layers.end(), size_t{0}) == config.cpu_layers.end());
-    if (primary_resident) weights.upload();
+    // Banks viewed in the GGUF's mapping leave nothing to upload (this fixture has no other backbone weights).
+    const bool all_mapped = config.map_cpu_experts && std::all_of(names.begin(), names.end(),
+        [&](const std::string & name) { return source.file_tensor_name(name).has_value(); });
+    if (primary_resident && !all_mapped) weights.upload();
     engine.finalize_weights();
     core::BackendWeightStore reference_weights(execution.backend(), execution.backend_type(), "test.moe.reference.weights", 1024 * 1024);
     std::vector<core::TensorValue> native;
@@ -437,7 +442,7 @@ void cpu_placement_precedence(core::ExecutionContext & execution, const assets::
     std::unique_ptr<core::ExecutionContext> auxiliary;
     auto * host = &execution;
     if (!core::is_host_backend(execution.backend())) {
-        core::BackendConfig config; config.threads = 8;
+        core::BackendConfig config; config.threads = engine::test::cpu_threads(8);
         auxiliary = std::make_unique<core::ExecutionContext>(config); host = auxiliary.get();
     }
     moe::PolicyConfig selection;
@@ -624,7 +629,7 @@ int main(int argc, char ** argv) {
     const auto start = std::chrono::steady_clock::now();
     try {
         engine::debug::configure_logging({true, std::nullopt});
-        core::BackendConfig config; config.threads = 8;
+        core::BackendConfig config; config.threads = engine::test::cpu_threads(8);
         if (argc > 1 && std::string(argv[1]) == "cuda") config.type = core::BackendType::Cuda;
         if (argc > 1 && std::string(argv[1]) == "vulkan") config.type = core::BackendType::Vulkan;
         if (argc > 1 && std::string(argv[1]) == "metal") config.type = core::BackendType::Metal;
@@ -662,6 +667,41 @@ int main(int argc, char ** argv) {
                 check_host_bank_failures(path, execution, names, reference, pinned);
             }
             cache_assignment_order(execution, *source);
+#if defined(__APPLE__)
+            if (execution.backend_type() == core::BackendType::Cpu || execution.backend_type() == core::BackendType::Metal) {
+                moe::EngineConfig pread;
+                pread.residency = moe::Residency::Staged;
+                pread.cache_slots = pread.read_threads = 4;
+                pread.pread_experts = true;
+                compare(execution, *source, pread, 7, true);
+            }
+#endif
+            {
+                detail::ExpertStorage store(path, false, 1, execution.backend(), moe::prepare_policy({}).eviction, 3);
+                const auto group = store.add_group(names, execution.backend(), 2);
+                store.stage(group, {0, 1});
+                store.stage(group, {2, 3});
+                store.stage_host(group, {3});
+                store.stage(group, {2, 4});
+                store.stage(group, {3, 4});
+                const auto stats = store.statistics();
+                require(stats.host_hits == 2 && stats.host_misses == 5 && stats.host_evictions == 2 &&
+                    stats.bytes_read == 5 * store.expert_bytes(group), "host cache reuse or eviction mismatch");
+                store.invalidate_cache();
+                store.stage(group, {3, 4});
+                require(store.statistics().host_misses == 7, "host cache survived explicit invalidation");
+            }
+            moe::EngineConfig bounded;
+            bounded.residency = moe::Residency::Staged;
+            bounded.host_cache_slots = bounded.cache_slots = 4;
+            compare(execution, *source, bounded, 1, false);
+            compare(execution, *source, bounded, 7, true);
+            if (!core::is_host_backend(execution.backend())) {
+                bounded.policies.placement = {"placement_cpu_share", {{"share", "0.5"}}};
+                compare(execution, *source, bounded, 7, false);
+                bounded.policies.placement.parameters["share"] = "1";
+                compare(execution, *source, bounded, 7, true);
+            }
             if (type == assets::TensorStorageType::F32) policy_observations(execution, *source);
             for (bool staged : {false, true}) for (bool cpu_layer : {false, true}) {
                 moe::EngineConfig mode;
@@ -674,6 +714,24 @@ int main(int argc, char ** argv) {
                     compare(execution, *source, mode, 7, false);
                     compare(execution, *source, mode, 1, true);
                 }
+            }
+            // A CPU layer that reads its banks in place from the GGUF's mapping gives the copied banks' results.
+            moe::EngineConfig mapped_cpu; mapped_cpu.cpu_layers = {0}; mapped_cpu.map_cpu_experts = true;
+            compare(execution, *source, mapped_cpu, 1, false);
+            compare(execution, *source, mapped_cpu, 7, true);
+            // A weight adapter's replacement banks must reach a mapped CPU layer: they are not the file's bytes any more,
+            // so they are copied through the adapter source instead of viewed in the mapping. The replacements are large
+            // enough that reading the file's own banks instead would exceed the tolerance below.
+            {
+                assets::WeightAdapter adapter;
+                std::vector<float> replacement(static_cast<size_t>(experts * width * width));
+                for (size_t i = 0; i < replacement.size(); ++i) replacement[i] = std::cos(static_cast<float>(i) * 0.021F + 1.0F) * 1.0F;
+                for (const auto & name : names) adapter.replacements[name] = {{experts, width, width}, replacement};
+                const auto adapted = assets::make_weight_adapter_source(source, std::move(adapter), "test.moe.adapter");
+                require(!adapted->file_tensor_name(names[0]) && source->file_tensor_name(names[0]) == names[0],
+                    "an adapted bank was offered as the file's bytes");
+                compare(execution, *adapted, mapped_cpu, 1, false);
+                compare(execution, *adapted, mapped_cpu, 7, true);
             }
             bucket_boundaries(execution, *source, reference);
             // Existing CUDA fused expert lowering is a separate graph contract,

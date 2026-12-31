@@ -1,6 +1,6 @@
 #include "engine/framework/runtime/moe_options.h"
 #include "engine/community_models/fish_drama3/generator.h"
-#include "cache_key.h"
+#include "engine/framework/io/cache_key.h"
 #include "prefill_cache.h"
 
 #include "engine/framework/debug/profiler.h"
@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <deque>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <numeric>
@@ -97,21 +98,21 @@ std::vector<float> last_hidden(const std::vector<float> & values, int64_t width)
     return {values.end() - width, values.end()};
 }
 
-void cache_backend_identity(Sha256 & hash, const core::ExecutionContext & execution) {
+void cache_backend_identity(io::Sha256 & hash, const core::ExecutionContext & execution) {
     const auto & config = execution.config();
-    cache_key_field(hash, std::to_string(static_cast<int>(execution.backend_type())));
-    cache_key_field(hash, std::to_string(config.device));
-    cache_key_field(hash, std::to_string(config.threads));
-    cache_key_field(hash, config.impl);
+    io::cache_key_field(hash, std::to_string(static_cast<int>(execution.backend_type())));
+    io::cache_key_field(hash, std::to_string(config.device));
+    io::cache_key_field(hash, std::to_string(config.threads));
+    io::cache_key_field(hash, config.impl);
     ggml_backend_dev_props props{};
     ggml_backend_dev_get_props(ggml_backend_get_device(execution.backend()), &props);
-    cache_key_field(hash, props.name ? props.name : "");
-    cache_key_field(hash, props.description ? props.description : "");
-    cache_key_field(hash, props.device_id ? props.device_id : "");
+    io::cache_key_field(hash, props.name ? props.name : "");
+    io::cache_key_field(hash, props.description ? props.description : "");
+    io::cache_key_field(hash, props.device_id ? props.device_id : "");
     for (const auto * name : {"GGML_CUDA_FORCE_CUBLAS_COMPUTE_32F", "GGML_CUDA_FORCE_CUBLAS_COMPUTE_16F",
              "GGML_CUDA_DISABLE_FUSION", "GGML_CUDA_DISABLE_GRAPHS", "NVIDIA_TF32_OVERRIDE", "CUBLAS_WORKSPACE_CONFIG"}) {
         const auto * value = std::getenv(name);
-        cache_key_field(hash, value ? ("=" + std::string(value)) : std::string{});
+        io::cache_key_field(hash, value ? ("=" + std::string(value)) : std::string{});
     }
 }
 
@@ -128,6 +129,11 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     }
     codec_batch_frames_ = static_cast<size_t>(runtime::parse_positive_i64_option(
         options.options, {"fish_drama3.codec_batch_frames"}, 4));
+    codec_window_frames_ = runtime::parse_i64_option(options.options, {"fish_drama3.codec_window_frames"}).value_or(0);
+    if (codec_window_frames_ < 0) throw std::runtime_error("fish_drama3.codec_window_frames must be zero or positive");
+    if (const auto value = runtime::find_option(options.options, {"fish_drama3.codec_overlap"})) {
+        codec_overlap_ = runtime::parse_bool_option(*value, "fish_drama3.codec_overlap");
+    }
     if (const auto value = runtime::find_option(options.options, {"fish_drama3.codec_async_decode"})) {
         codec_async_decode_ = runtime::parse_bool_option(*value, "fish_drama3.codec_async_decode");
     }
@@ -137,6 +143,22 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     if (const auto value = runtime::find_option(options.options, {"fish_drama3.reuse_reference_prefill"})) {
         reuse_reference_prefill_ = runtime::parse_bool_option(*value, "fish_drama3.reuse_reference_prefill");
     }
+    auto tower_config = assets_->tower;
+    tower_config.lora = runtime::find_option(options.options, {"fish_drama3.lora"}).value_or("");
+    tower_config.lora_root = runtime::find_option(options.options, {"fish_drama3.lora_root"}).value_or("");
+    tower_config.lora_max_rank = runtime::parse_positive_i64_option(
+        options.options, {"fish_drama3.lora_max_rank"}, kMaxLoraRank);
+    tower_config.lora_scale = runtime::parse_finite_float_option(options.options, {"fish_drama3.lora_scale"}).value_or(1.0F);
+    if (tower_config.lora_max_rank > kMaxLoraRank || tower_config.lora_scale < 0)
+        throw std::runtime_error("Drama 3 requires lora_max_rank in [1, 64] and nonnegative lora_scale");
+    if (!tower_config.lora.empty() && !tower_config.lora_root.empty())
+        throw std::runtime_error("Choose either fish_drama3.lora or fish_drama3.lora_root");
+    if (!tower_config.lora_root.empty()) {
+        if (!streaming || !std::filesystem::is_directory(tower_config.lora_root))
+            throw std::runtime_error("Dynamic Drama 3 LoRA requires a streaming session and an adapter directory");
+        tower_config.lora_root = std::filesystem::canonical(tower_config.lora_root);
+    }
+
     auto backbone_config = assets_->backbone;
     backbone_config.decode_cache_steps = cache_steps_;
     const auto perf_mode = runtime::find_option(options.options, {"fish_drama3.perf_mode"}).value_or("off");
@@ -183,7 +205,7 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     decoder_ = backbone_->create_decode_session(cache_steps_);
     const auto tower_prefill_cache_mb = runtime::parse_i64_option(options.options, {"fish_drama3.tower_prefill_cache_mb"}).value_or(256);
     if (tower_prefill_cache_mb < 0 || tower_prefill_cache_mb > 4096) throw std::runtime_error("Drama 3 tower_prefill_cache_mb must be between 0 and 4096");
-    tower_ = std::make_unique<Drama3Tower>(assets_->model_weights, assets_->tower, execution, cache_steps_,
+    tower_ = std::make_unique<Drama3Tower>(assets_->model_weights, tower_config, execution, cache_steps_,
         static_cast<size_t>(tower_prefill_cache_mb) * 1024u * 1024u);
     auto codec_backend = options.backend;
     if (const auto value = runtime::find_option(options.options, {"fish_drama3.codec_backend"})) {
@@ -197,6 +219,11 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     codec_options.encoder_bf16_compute = true;
     if (const auto value = runtime::find_option(options.options, {"fish_drama3.codec_encoder_bf16_compute"})) {
         codec_options.encoder_bf16_compute = runtime::parse_bool_option(*value, "fish_drama3.codec_encoder_bf16_compute");
+    }
+    // The fused snake kernel is validated on CUDA; other backends keep the division-based snake.
+    codec_options.fused_snake = codec_backend.type == core::BackendType::Cuda;
+    if (const auto value = runtime::find_option(options.options, {"fish_drama3.codec_fused_snake"})) {
+        codec_options.fused_snake = runtime::parse_bool_option(*value, "fish_drama3.codec_fused_snake");
     }
     const auto component = codecs::FishDacCodecComponent::load_from_tensor_source(assets_->codec_weights,
         assets_->codec, {}, codec_execution_->backend(), codec_backend.type, codec_options);
@@ -213,32 +240,34 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     const bool persist_prefill = reuse_reference_prefill_ && !prefill_dir.empty();
     if (!reference_dir.empty() || persist_prefill) {
         try {
-            const auto build_id = drama3_cache_build_id();
+            const auto build_id = io::module_build_id();
             if (!build_id.empty()) {
-                Sha256 identity;
-                cache_key_field(identity, build_id);
-                cache_file_identity(identity, assets_->codec_weights->source_path());
-                cache_key_field(identity, assets_->resources.read_text("config"));
+                io::Sha256 identity;
+                io::cache_key_field(identity, build_id);
+                io::cache_file_identity(identity, assets_->codec_weights->source_path());
+                io::cache_key_field(identity, assets_->resources.read_text("config"));
                 if (!reference_dir.empty()) {
                     auto encoder = identity;
                     cache_backend_identity(encoder, *codec_execution_);
-                    cache_key_field(encoder, codec_options.encoder_bf16_compute ? "bf16" : "native");
-                    cache_key_field(encoder, codec_encoder_f32_accumulation ? "f32" : "native");
-                    cache_key_field(encoder, std::to_string(codec_encoder_chunk_samples));
+                    io::cache_key_field(encoder, codec_options.encoder_bf16_compute ? "bf16" : "native");
+                    io::cache_key_field(encoder, codec_encoder_f32_accumulation ? "f32" : "native");
+                    io::cache_key_field(encoder, std::to_string(codec_encoder_chunk_samples));
                     reference_cache_.set_disk_cache(std::filesystem::u8path(reference_dir), encoder.hex(),
                         assets_->tower.codebook_size);
                 }
                 if (persist_prefill) {
                     if (assets_->model_weights->source_path() != assets_->codec_weights->source_path()) {
-                        cache_file_identity(identity, assets_->model_weights->source_path());
+                        io::cache_file_identity(identity, assets_->model_weights->source_path());
                     }
+                    // A fixed adapter can change in place between offline sessions.
+                    if (!tower_config.lora.empty()) io::cache_file_identity(identity, tower_config.lora / "adapter.json");
                     cache_backend_identity(identity, execution);
                     const std::map<std::string, std::string> sorted_options(options.options.begin(), options.options.end());
                     for (const auto & [key, value] : sorted_options) {
                         if (key == "fish_drama3.reference_cache_dir" || key == "fish_drama3.prefill_cache_dir" ||
                             key == "fish_drama3.reuse_prefill") continue;
-                        cache_key_field(identity, key);
-                        cache_key_field(identity, value);
+                        io::cache_key_field(identity, key);
+                        io::cache_key_field(identity, value);
                     }
                     prefill_identity_ = identity.hex();
                     prefill_disk_cache_.emplace(io::DiskCacheConfig{
@@ -287,9 +316,9 @@ std::vector<float> Drama3Generator::prefill_reference_prompt(const std::vector<D
         reference_prefill_.reset();
         if (prefill_disk_cache_) {
             const auto started = std::chrono::steady_clock::now();
-            Sha256 key;
-            cache_key_field(key, prefill_identity_);
-            cache_key_field(key, cache_bytes(prompt.data(), reference_end));
+            io::Sha256 key;
+            io::cache_key_field(key, prefill_identity_);
+            io::cache_key_field(key, io::cache_bytes(prompt.data(), reference_end));
             disk_key = "fish_drama3/prefill/v1/" + key.hex();
             try {
                 if (const auto payload = prefill_disk_cache_->get(disk_key)) {
@@ -547,6 +576,11 @@ Drama3Generation Drama3Generator::generate(const std::string & text, const std::
         runtime::StreamingAudioController<int32_t> & stream;
         ~CodecJoin() { stop(true); stream.reset(); }
     } codec_join{stop_codec, streaming_audio_};
+    // Offline: decode each codec window on a worker as soon as it is generated.
+    std::unique_ptr<codecs::FishDacOverlappedDecode> overlapped;
+    if (!streaming && codec_window_frames_ > 0 && codec_overlap_) {
+        overlapped = std::make_unique<codecs::FishDacOverlappedDecode>(*codec_, 10, codec_window_frames_);
+    }
     if (streaming && codec_async_decode_) {
         codec_worker = std::thread([&] {
             try {
@@ -618,6 +652,7 @@ Drama3Generation Drama3Generator::generate(const std::string & text, const std::
         }
         component_ms[6] += debug::elapsed_ms(tower_started) - (component_ms[5] - sampling_before_tower);
         output_frames.push_back(next);
+        if (overlapped) overlapped->push(next.data() + 1);
         if (step == 0) mark_phase("tower_first_frame_ms");
         recent.push_back(next[0]);
         if (recent.size() > 16) recent.pop_front();
@@ -678,8 +713,18 @@ Drama3Generation Drama3Generator::generate(const std::string & text, const std::
             backbone_->release_prefill_graphs();
             tower_->release_prefill_graphs();
         }
-        result.audio = codec_->decode_codes(result.codes);
-        codec_->release_runtime_graphs();
+        // The windowed decode keeps the codec's device memory bounded by the window
+        // (and its one graph cached for the next take); the whole-generation graph
+        // grows with the frame count and is released after each take.
+        if (overlapped) {
+            // Only the windows not yet decoded during generation are left.
+            result.audio = overlapped->finish();
+        } else if (codec_window_frames_ > 0) {
+            result.audio = codec_->decode_codes_windowed(result.codes, codec_window_frames_);
+        } else {
+            result.audio = codec_->decode_codes(result.codes);
+            codec_->release_runtime_graphs();
+        }
         component_ms[8] += debug::elapsed_ms(component_started);
     }
     const char * component_keys[] = {"drama3.setup_ms", "drama3.embedding_ms", "drama3.backbone_prefill_ms",

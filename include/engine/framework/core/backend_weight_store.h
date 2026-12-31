@@ -25,6 +25,8 @@ namespace engine::core {
 
 class BackendWeightStore {
 public:
+    enum class UploadRetention { Discard, Retain };
+
     struct TensorPart {
         std::string name;
         std::vector<int64_t> shape;
@@ -35,11 +37,12 @@ public:
         BackendType backend_type,
         std::string name,
         size_t context_bytes,
-        ggml_backend_buffer_type_t buffer_type = nullptr)
+        ggml_backend_buffer_type_t buffer_type = nullptr,
+        UploadRetention retention = UploadRetention::Discard)
         : backend_(backend),
           backend_type_(backend_type),
           name_(std::move(name)),
-          buffer_type_(buffer_type) {
+          buffer_type_(buffer_type), retention_(retention) {
         if (backend_ == nullptr) {
             throw std::runtime_error(name_ + " backend is not initialized");
         }
@@ -201,6 +204,22 @@ public:
         return value;
     }
 
+    // Repacked weights can use the same native storage policy as direct loads.
+    assets::TensorStorageType backend_safe_loaded_storage_type(
+        const assets::TensorSource & source,
+        std::string_view tensor_name,
+        assets::TensorStorageType storage_type) const {
+        if (storage_type != assets::TensorStorageType::Native) {
+            return storage_type;
+        }
+        const auto native_type = assets::tensor_storage_type_for_dtype(source.require_metadata(tensor_name).dtype);
+        if ((backend_type_ == BackendType::Vulkan || backend_type_ == BackendType::Metal) &&
+            native_type == assets::TensorStorageType::BF16) {
+            return assets::TensorStorageType::F16;
+        }
+        return native_type;
+    }
+
     TensorValue make_from_f32(
         const TensorShape & shape,
         assets::TensorStorageType storage_type,
@@ -214,6 +233,22 @@ public:
         return value;
     }
 
+    // Pass only whole matmul weights. Shared embeddings, views and weights
+    // read back by the host must retain their ordinary layout.
+    using MatmulWeights = std::vector<ggml_tensor *>;
+
+    void upload(const MatmulWeights & weights) {
+        if (backend_type_ != BackendType::Cpu || buffer_type_ || weights.empty()) return upload();
+        using Allocate = ggml_backend_buffer_t (*)(ggml_backend_t, ggml_context *, ggml_tensor * const *, size_t);
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_));
+        auto allocate = reinterpret_cast<Allocate>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_alloc_matmul_weights"));
+        if (!allocate) return upload();
+        if (uploaded()) throw std::runtime_error(name_ + " weights were already uploaded");
+        buffer_ = allocate(backend_, ctx_.get(), weights.data(), weights.size());
+        upload_pending();
+    }
+
     void upload() {
         if (buffer_ != nullptr) {
             throw std::runtime_error(name_ + " weights were already uploaded");
@@ -221,6 +256,29 @@ public:
         buffer_ = buffer_type_ != nullptr
             ? ggml_backend_alloc_ctx_tensors_from_buft(ctx_.get(), buffer_type_)
             : ggml_backend_alloc_ctx_tensors(ctx_.get(), backend_);
+        upload_pending();
+    }
+
+    // Retained recipes borrow TensorSource objects, which must outlive this store.
+    // Release graph plans/captures and dependent views before releasing weights.
+    bool uploaded() const noexcept { return buffer_ != nullptr; }
+
+    void release_buffer() {
+        if (retention_ != UploadRetention::Retain)
+            throw std::logic_error(name_ + " buffer release requires retained upload recipes");
+        ggml_backend_synchronize(backend_);
+        for (auto * tensor = ggml_get_first_tensor(ctx_.get()); tensor;
+             tensor = ggml_get_next_tensor(ctx_.get(), tensor)) {
+            tensor->data = nullptr;
+            tensor->buffer = nullptr;
+            tensor->extra = nullptr;
+        }
+        if (buffer_) ggml_backend_buffer_free(buffer_);
+        buffer_ = nullptr;
+    }
+
+private:
+    void upload_pending() {
         if (buffer_ == nullptr) {
             throw std::runtime_error("failed to allocate " + name_ + " backend weight buffer");
         }
@@ -249,8 +307,10 @@ public:
                 upload.source->set_backend_f32_tensor(upload.tensor, upload.name, upload.expected_shape);
             } else {
                 upload_bytes(upload.tensor, upload.bytes);
-                upload.bytes.clear();
-                upload.bytes.shrink_to_fit();
+                if (retention_ == UploadRetention::Discard) {
+                    upload.bytes.clear();
+                    upload.bytes.shrink_to_fit();
+                }
             }
             // Per-tensor progress report (llama.cpp pace): the tensor reads and
             // backend copies below are the long pole of a model load, so each
@@ -258,11 +318,12 @@ public:
             engine::core::add_uploaded_weight_bytes(ggml_nbytes(upload.tensor));
             engine::core::emit_weight_upload_progress(name_);
         }
-        pending_.clear();
-        pending_.shrink_to_fit();
+        if (retention_ == UploadRetention::Discard) {
+            pending_.clear();
+            pending_.shrink_to_fit();
+        }
     }
 
-private:
     struct GgmlContextDeleter {
         void operator()(ggml_context * ctx) const noexcept {
             if (ctx != nullptr) {
@@ -339,21 +400,6 @@ private:
             return assets::TensorStorageType::F32;
         }
         return resolved_type;
-    }
-
-    assets::TensorStorageType backend_safe_loaded_storage_type(
-        const assets::TensorSource & source,
-        std::string_view tensor_name,
-        assets::TensorStorageType storage_type) const {
-        if (storage_type != assets::TensorStorageType::Native) {
-            return storage_type;
-        }
-        const auto native_type = assets::tensor_storage_type_for_dtype(source.require_metadata(tensor_name).dtype);
-        if ((backend_type_ == BackendType::Vulkan || backend_type_ == BackendType::Metal) &&
-            native_type == assets::TensorStorageType::BF16) {
-            return assets::TensorStorageType::F16;
-        }
-        return native_type;
     }
 
     ggml_type type_for_storable_derived_tensor(
@@ -519,6 +565,7 @@ private:
     BackendType backend_type_ = BackendType::Cpu;
     std::string name_;
     ggml_backend_buffer_type_t buffer_type_ = nullptr;
+    UploadRetention retention_;
     std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
     ggml_backend_buffer_t buffer_ = nullptr;
     std::vector<PendingUpload> pending_;

@@ -1,5 +1,6 @@
 #include "engine/framework/modules/speech_encoders/rope_transformer_encoder_runtime.h"
 
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/modules/activation_modules.h"
 #include "engine/framework/modules/attention/grouped_query_attention.h"
 #include "engine/framework/modules/positional_modules.h"
@@ -200,7 +201,14 @@ struct RopeTransformerEncoderRuntime::Impl {
             ggml_set_output(output.tensor);
             ggml_build_forward_expand(next->graph, output.tensor);
         }
-        core::validate_backend_graph_supported(execution.backend(), next->graph, "RoPE transformer encoder");
+        debug::timing_log_context_reservation("framework.rope_transformer_encoder.graph", next->context);
+        if (graph_config.validate_cpu_extra_buffers) {
+            core::validate_backend_graph_with_cpu_extra_buffers(
+                execution.backend(), next->graph, "RoPE transformer encoder");
+        } else {
+            core::validate_backend_graph_supported(
+                execution.backend(), next->graph, "RoPE transformer encoder");
+        }
         next->allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(execution.backend()));
         if (!ggml_gallocr_alloc_graph(next->allocator, next->graph))
             throw std::runtime_error("RoPE encoder graph allocation failed");

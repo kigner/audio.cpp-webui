@@ -1,4 +1,5 @@
 #include "engine/models/fireredtts3/session.h"
+#include "engine/framework/runtime/language.h"
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
@@ -7,10 +8,9 @@
 #include "engine/framework/text/chunking.h"
 #include "engine/framework/text/chinese_normalization.h"
 #include "engine/framework/text/text_normalization.h"
-#include "engine/framework/text/utf8.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/models/fireredtts3/pipeline.h"
 
-#include <cctype>
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
@@ -34,28 +34,17 @@ int64_t default_text_chunk_size(const runtime::TaskRequest & request) {
         return kDefaultTextChunkSize;
     }
     const std::string_view text = request.text_input->text;
-    engine::text::utf8_codepoint_count(text, "FireRedTTS3 text");
-    size_t cjk = 0;
-    size_t other = 0;
-    for (size_t pos = 0; pos < text.size();) {
-        const auto ch = static_cast<unsigned char>(text[pos]);
-        if (ch < 0x80U) {
-            other += std::isalnum(ch) != 0;
-            ++pos;
-        } else if ((ch & 0xE0U) == 0xC0U) {
-            ++other;
-            pos += 2;
-        } else if ((ch & 0xF0U) == 0xE0U) {
-            const uint32_t cp = ((ch & 0x0FU) << 12) | ((static_cast<unsigned char>(text[pos + 1]) & 0x3FU) << 6) |
-                (static_cast<unsigned char>(text[pos + 2]) & 0x3FU);
-            cjk += (cp >= 0x3040U && cp <= 0x30FFU) || (cp >= 0x3400U && cp <= 0x4DBFU) ||
-                (cp >= 0x4E00U && cp <= 0x9FFFU) || (cp >= 0xAC00U && cp <= 0xD7A3U);
-            pos += 3;
-        } else {
-            pos += 4;
-        }
+    // Keep the checkpoint's budget heuristic as data, not a framework script policy.
+    static const std::vector<std::vector<text::CodepointRange>> groups{
+        {text::kana, text::cjk_extension_a_block, text::cjk_unified_ideographs_block, text::hangul_syllables},
+        {text::ascii_digits, text::ascii_upper, text::ascii_lower, {0x80, 0x7FF}},
+    };
+    try {
+        const auto counts = text::count_codepoints(text, groups);
+        return counts[0] > counts[1] ? kDefaultCjkTextChunkSize : kDefaultTextChunkSize;
+    } catch (const std::invalid_argument & error) {
+        throw runtime::InvalidRequestError(std::string("FireRedTTS3 text is not valid UTF-8: ") + error.what());
     }
-    return cjk > other ? kDefaultCjkTextChunkSize : kDefaultTextChunkSize;
 }
 
 const char * variant_name(FireRedTTS3Variant variant) {
@@ -81,16 +70,6 @@ std::shared_ptr<const engine::model_spec::ModelContract> require_contract(
     return contract;
 }
 
-std::string request_language(const runtime::TaskRequest & request) {
-    if (const auto language = runtime::find_option(request.options, {"language"})) {
-        return *language;
-    }
-    if (request.text_input.has_value() && !request.text_input->language.empty()) {
-        return request.text_input->language;
-    }
-    return "Chinese";
-}
-
 bool has_prefix(std::string_view value, std::string_view prefix) {
     return value.size() >= prefix.size() && value.substr(0, prefix.size()) == prefix;
 }
@@ -109,7 +88,7 @@ std::string normalize_fire_red_tts3_text(std::string_view language, std::string_
 
 FireRedTTS3BaseRequest make_base_request(
     const FireRedTTS3TextTokenizer & tokenizer,
-    const runtime::TaskRequest & request) {
+    const runtime::TaskRequest & request, const std::string & language) {
     if (!request.text_input.has_value() || request.text_input->text.empty()) {
         throw std::runtime_error("FireRedTTS3 Base requires text input");
     }
@@ -119,7 +98,7 @@ FireRedTTS3BaseRequest make_base_request(
         throw std::runtime_error("FireRedTTS3 Base voice clone requires reference audio");
     }
     FireRedTTS3BaseRequest out;
-    out.language = request_language(request);
+    out.language = language;
     out.reference_text = runtime::find_option(request.options, {"reference_text"}).value_or("");
     out.prompt_audio = *request.voice->speaker->audio;
     const std::string normalized_text = normalize_fire_red_tts3_text(out.language, request.text_input->text);
@@ -134,7 +113,7 @@ FireRedTTS3BaseRequest make_base_request(
     }
     if (const auto stop = runtime::parse_finite_float_option(request.options, {"stop_threshold"})) {
         if (*stop < 0.0F || *stop > 1.0F) {
-            throw std::runtime_error("FireRedTTS3 Base stop_threshold must be in [0, 1]");
+            throw runtime::InvalidRequestError("FireRedTTS3 Base stop_threshold must be in [0, 1]");
         }
         out.stop_threshold = *stop;
     }
@@ -157,13 +136,13 @@ void apply_common_generation_options(
     }
     if (const auto stop = runtime::parse_finite_float_option(request.options, {"stop_threshold"})) {
         if (*stop < 0.0F || *stop > 1.0F) {
-            throw std::runtime_error("FireRedTTS3 Instruct stop_threshold must be in [0, 1]");
+            throw runtime::InvalidRequestError("FireRedTTS3 Instruct stop_threshold must be in [0, 1]");
         }
         out.stop_threshold = *stop;
     }
 }
 
-FireRedTTS3InstructRequest make_instruct_request(const runtime::TaskRequest & request) {
+FireRedTTS3InstructRequest make_instruct_request(const runtime::TaskRequest & request, const std::string & language) {
     const std::string mode = runtime::find_option(request.options, {"template_name"}).value_or(
         request.audio_input.has_value() ? "acoustic_edit" : "instruct_tts");
     FireRedTTS3InstructRequest out;
@@ -181,7 +160,7 @@ FireRedTTS3InstructRequest make_instruct_request(const runtime::TaskRequest & re
         out.task = FireRedTTS3InstructTask::Clone;
         out.prompt_audio = *request.voice->speaker->audio;
         out.instruction = runtime::find_option(request.options, {"reference_text"}).value_or(out.instruction);
-        out.text = normalize_fire_red_tts3_text(request_language(request), out.text);
+        out.text = normalize_fire_red_tts3_text(language, out.text);
         apply_common_generation_options(request, 1234, 2.0F, out);
         return out;
     }
@@ -192,7 +171,7 @@ FireRedTTS3InstructRequest make_instruct_request(const runtime::TaskRequest & re
         out.task = FireRedTTS3InstructTask::VoiceDesign;
         out.infer_text = true;
         out.text_do_sample = true;
-        out.text = normalize_fire_red_tts3_text(request_language(request), out.text);
+        out.text = normalize_fire_red_tts3_text(language, out.text);
         apply_common_generation_options(request, 2, 1.2F, out);
         return out;
     }
@@ -216,14 +195,14 @@ FireRedTTS3InstructRequest make_instruct_request(const runtime::TaskRequest & re
         apply_common_generation_options(request, 1234, 1.2F, out);
         return out;
     }
-    throw std::runtime_error("unknown FireRedTTS3 Instruct mode: " + mode);
+    throw runtime::InvalidRequestError("unknown FireRedTTS3 Instruct mode: " + mode);
 }
 
 std::vector<runtime::TaskRequest> split_request(const runtime::TaskRequest & request) {
     const int64_t text_chunk_size =
         engine::text::parse_text_chunk_size_override(request.options).value_or(default_text_chunk_size(request));
     if (text_chunk_size <= 0) {
-        throw std::runtime_error("FireRedTTS3 text_chunk_size must be positive");
+        throw runtime::InvalidRequestError("FireRedTTS3 text_chunk_size must be positive");
     }
     const auto text_chunk_mode =
         engine::text::parse_text_chunk_mode_override(request.options).value_or(engine::text::TextChunkMode::Default);
@@ -364,11 +343,12 @@ runtime::TaskResult FireRedTTS3Session::run(const runtime::TaskRequest & request
     runtime::TaskResult result;
     runtime::AudioBuffer merged_audio;
     std::string generated_text;
+    const auto language = runtime::option_or_text_language(request.options, request.text_input).value_or("Chinese");
     try {
         auto chunk_requests = split_request(request);
         for (size_t i = 0; i < chunk_requests.size(); ++i) {
             if (is_instruct) {
-                auto parsed = make_instruct_request(chunk_requests[i]);
+                auto parsed = make_instruct_request(chunk_requests[i], language);
                 if (i > 0) {
                     parsed.seed += static_cast<uint32_t>(i);
                 }
@@ -378,7 +358,7 @@ runtime::TaskResult FireRedTTS3Session::run(const runtime::TaskRequest & request
                     generated_text += generated.generated_text;
                 }
             } else {
-                auto parsed = make_base_request(*tokenizer_, chunk_requests[i]);
+                auto parsed = make_base_request(*tokenizer_, chunk_requests[i], language);
                 if (i > 0) {
                     parsed.seed += static_cast<uint32_t>(i);
                 }
@@ -404,7 +384,7 @@ runtime::TaskResult FireRedTTS3Session::run(const runtime::TaskRequest & request
     }
     result.audio_output = std::move(merged_audio);
     if (!generated_text.empty()) {
-        result.text_output = runtime::Transcript{std::move(generated_text), request_language(request)};
+        result.text_output = runtime::Transcript{std::move(generated_text), language};
     }
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;

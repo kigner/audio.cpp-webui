@@ -1,4 +1,5 @@
 #include "engine/models/qwen3_tts/talker.h"
+#include "engine/models/qwen3_tts/conditioning.h"
 
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/backend.h"
@@ -17,13 +18,13 @@
 #include "engine/framework/sampling/hf_sampler.h"
 
 #include "engine/framework/core/constant_tensor_cache.h"
+#include "engine/framework/io/text.h"
 
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml.h>
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -141,6 +142,7 @@ bool talker_prefill_equal(const Qwen3TalkerPrefill & lhs, const Qwen3TalkerPrefi
         lhs.language != rhs.language ||
         lhs.icl_mode != rhs.icl_mode ||
         lhs.x_vector_only_mode != rhs.x_vector_only_mode ||
+        lhs.text_conditioning_mode != rhs.text_conditioning_mode ||
         lhs.reference_codes.has_value() != rhs.reference_codes.has_value() ||
         lhs.speaker_embedding.has_value() != rhs.speaker_embedding.has_value()) {
         return false;
@@ -187,13 +189,6 @@ struct CodePredictorTiming {
     double graph_compute_ms = 0.0;
     double output_read_ms = 0.0;
 };
-
-std::string ascii_lower(std::string value) {
-    for (char & ch : value) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return value;
-}
 
 template <typename Config>
 int64_t attention_head_dim(const Config & config) {
@@ -553,63 +548,15 @@ PromptEmbeddingState build_prompt_state(
     const auto tts_eos = row_at(tts_special, 1, config.hidden_size);
     const auto tts_pad = row_at(tts_special, 2, config.hidden_size);
 
+    static const auto names = text::LanguageMap::exact(
+        {"zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"}, text::LanguageFormat::LowerName);
+    const auto condition = engine::models::qwen3_tts::codec_condition(
+        config, prefill.language, prefill.prompt_mode == Qwen3TalkerPromptMode::CustomVoice
+            ? &prefill.speaker : nullptr, "Qwen3", &names);
+    const auto & codec_prefix = condition.prefix;
     std::vector<float> custom_voice_speaker_embed;
-    std::string language = ascii_lower(prefill.language);
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 10> kLanguageCodeAliases = {{
-        {"zh", "chinese"},
-        {"en", "english"},
-        {"ja", "japanese"},
-        {"ko", "korean"},
-        {"de", "german"},
-        {"fr", "french"},
-        {"ru", "russian"},
-        {"pt", "portuguese"},
-        {"es", "spanish"},
-        {"it", "italian"},
-    }};
-    for (const auto & [code, label] : kLanguageCodeAliases) {
-        if (language == code) {
-            language = label;
-            break;
-        }
-    }
-    if (prefill.prompt_mode == Qwen3TalkerPromptMode::CustomVoice) {
-        const std::string speaker = ascii_lower(prefill.speaker);
-        const auto speaker_it = config.speaker_id.find(speaker);
-        if (speaker_it == config.speaker_id.end()) {
-            throw std::runtime_error("Qwen3 custom voice unsupported speaker: " + prefill.speaker);
-        }
-        const auto dialect_it = config.speaker_dialect.find(speaker);
-        if (dialect_it == config.speaker_dialect.end()) {
-            throw std::runtime_error("Qwen3 custom voice missing dialect entry for speaker: " + prefill.speaker);
-        }
-        if ((language == "chinese" || language == "auto") && dialect_it->second.has_value()) {
-            language = *dialect_it->second;
-        }
-        custom_voice_speaker_embed = lookup_rows(
-            weights.codec_embedding,
-            config.hidden_size,
-            {static_cast<int32_t>(speaker_it->second)});
-    }
-
-    std::vector<int32_t> codec_prefix;
-    if (language == "auto") {
-        codec_prefix = {
-            static_cast<int32_t>(config.codec_nothink_id),
-            static_cast<int32_t>(config.codec_think_bos_id),
-            static_cast<int32_t>(config.codec_think_eos_id),
-        };
-    } else {
-        const auto language_it = config.codec_language_id.find(language);
-        if (language_it == config.codec_language_id.end()) {
-            throw std::runtime_error("Qwen3 talker unsupported language: " + prefill.language);
-        }
-        codec_prefix = {
-            static_cast<int32_t>(config.codec_think_id),
-            static_cast<int32_t>(config.codec_think_bos_id),
-            static_cast<int32_t>(language_it->second),
-            static_cast<int32_t>(config.codec_think_eos_id),
-        };
+    if (condition.speaker) {
+        custom_voice_speaker_embed = lookup_rows(weights.codec_embedding, config.hidden_size, {*condition.speaker});
     }
 
     if (prefill.prompt_mode == Qwen3TalkerPromptMode::VoiceDesign ||
@@ -707,16 +654,27 @@ PromptEmbeddingState build_prompt_state(
             weights,
             config, projection);
         append_row(text_embed, tts_eos);
-        append_rows(
+        if (prefill.text_conditioning_mode == Qwen3TextConditioningMode::Prefill) {
+            append_rows(
+                state.prompt,
+                add_rows(
+                    text_embed,
+                    lookup_rows(
+                        weights.codec_embedding,
+                        config.hidden_size,
+                        std::vector<int32_t>(text_ids.size() + 1, static_cast<int32_t>(config.codec_pad_id)))));
+            append_row(state.prompt, add_rows(tts_pad, row_at(codec_embed, codec_rows - 1, config.hidden_size)));
+            state.trailing_text = tts_pad;
+            return state;
+        }
+        append_row(
             state.prompt,
             add_rows(
-                text_embed,
-                lookup_rows(
-                    weights.codec_embedding,
-                    config.hidden_size,
-                    std::vector<int32_t>(text_ids.size() + 1, static_cast<int32_t>(config.codec_pad_id)))));
-        append_row(state.prompt, add_rows(tts_pad, row_at(codec_embed, codec_rows - 1, config.hidden_size)));
-        state.trailing_text = tts_pad;
+                row_at(text_embed, 0, config.hidden_size),
+                row_at(codec_embed, codec_rows - 1, config.hidden_size)));
+        state.trailing_text.assign(
+            text_embed.begin() + static_cast<std::ptrdiff_t>(config.hidden_size),
+            text_embed.end());
         return state;
     }
 
@@ -1037,9 +995,7 @@ public:
         code_predictor_constants_.reset();
         talker_constants_.reset();
         weights_.reset();
-        if (backend_ != nullptr) {
-            ggml_backend_free(backend_);
-        }
+        engine::core::free_backend(backend_);
     }
 
     const Qwen3TTSAssets & assets() const noexcept {

@@ -91,9 +91,28 @@
       {
         "name": "audio_chunk_duration_sec",
         "type": "float",
-        "description": "VAD maximum chunk duration; omitted inherits the session duration. Fixed/long_form windows use the session setting, not this request override.",
+        "description": "VAD maximum chunk duration in seconds; default 30. Fixed/long_form windows use the session setting, not this request override.",
         "required": false,
-        "min": 0.001
+        "min": 0.001,
+        "default": 30
+      },
+      {
+        "name": "vad_speech_recovery",
+        "type": "bool",
+        "description": "With audio_chunk_mode=vad, decode speech the VAD found once more where the decoder wrote no word for two seconds or longer; default false.",
+        "required": false,
+        "default": false
+      },
+      {
+        "name": "word_end_strategy",
+        "type": "enum",
+        "description": "Where a word ends. next_word: where the next word begins, so a pause after the word is part of it. last_token: with the predicted duration of its last token. The stateless long-form strategy and vad_speech_recovery always use last_token; default next_word.",
+        "values": [
+          "next_word",
+          "last_token"
+        ],
+        "required": false,
+        "default": "next_word"
       }
     ],
     "session": [
@@ -199,6 +218,17 @@
         "default": "full_context"
       },
       {
+        "name": "long_form_strategy",
+        "type": "enum",
+        "description": "Offline long-form decoding strategy. stateful retains the existing incremental center-frame decoder; stateless decodes complete context windows independently and selects words by timestamp midpoint. Does not change full-context, streaming or VAD execution.",
+        "values": [
+          "stateful",
+          "stateless"
+        ],
+        "required": false,
+        "default": "stateful"
+      },
+      {
         "name": "audio_chunk_threshold_sec",
         "type": "float",
         "description": "Duration threshold used by offline_mode=auto before switching to bounded-window long-form execution; default 30 seconds.",
@@ -269,6 +299,34 @@
         "Orukeet-GGUF/orukeet-f16.gguf"
       ],
       "strip_prefix": "Orukeet-GGUF"
+    },
+    {
+      "id": "parakeet_ultra_q8_0",
+      "display_name": "Parakeet Ultra Q8_0 GGUF (Parakeet-TDT 0.6B v3 fine-tune)",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "Parakeet-Ultra-GGUF",
+      "files": [
+        "parakeet-ultra-q8_0.gguf"
+      ],
+      "download": {
+        "kind": "huggingface_snapshot",
+        "repo": "drakulavich/Parakeet-Ultra-GGUF"
+      }
+    },
+    {
+      "id": "parakeet_ultra_f16",
+      "display_name": "Parakeet Ultra F16 GGUF (Parakeet-TDT 0.6B v3 fine-tune)",
+      "format": "gguf",
+      "precision": "f16",
+      "target_directory": "Parakeet-Ultra-GGUF",
+      "files": [
+        "parakeet-ultra-f16.gguf"
+      ],
+      "download": {
+        "kind": "huggingface_snapshot",
+        "repo": "drakulavich/Parakeet-Ultra-GGUF"
+      }
     }
   ],
   "dependencies": [],

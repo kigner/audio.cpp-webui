@@ -38,7 +38,7 @@ runtime::ModelCliInterface cli(const FishAudioAssets &) {
         {"multi_reference_cond", "JSON", "Ordered Fish Audio reference conditioning pairs: [{\"audio\":\"ref.wav\",\"text\":\"transcript\"}, ...]."},
         {"max_tokens", "int", "Maximum Fish Audio semantic tokens to generate; default 1024. Zero selects the default token budget.", false, "1024", "0"},
         {"text_chunk_size", "N", "Long-form text chunk size; default 200.", false, "200", "1"},
-        {"text_chunk_mode", "default|word_budget|tag_aware|japanese|endline", "Framework text chunking mode.", false, "word_budget"},
+        {"text_chunk_mode", "default|word_budget|tag_aware|japanese|endline", "Framework text chunking mode; default tag_aware.", false, "tag_aware"},
         {"top_p", "FLOAT", "Top-p sampling value in (0, 1]; default 0.8.", false, "0.8", "0.0", "1.0"},
         {"top_k", "N", "Top-k sampling value.", false, "30", "1"},
         {"temperature", "FLOAT", "Semantic-token sampling temperature in (0, 2); default 0.8.", false, "0.8", "0.0", "2.0"},
@@ -49,13 +49,17 @@ runtime::ModelCliInterface cli(const FishAudioAssets &) {
         {"fish_audio.lora_scale", "float", "Multiplier for the adapter's alpha/r scaling; default 1.", false, "1"},
         {"fish_audio.mem_saver", "true|false", "Release cached AR runtime graphs after each request; default false.", false, "false"},
         {"fish_audio.reference_cache_slots", "n", "Prepared reference-audio cache slots; default 1.", false, "1", "0"},
+        {"fish_audio.reference_cache_dir", "path", "Directory that keeps encoded reference codes across restarts; unset keeps them in memory only. Entries are keyed by the build, codec checkpoint, encoder options, device and reference waveform.", false},
         {"fish_audio.weight_type", "native|f32|f16|bf16|q8_0", "AR matmul weight storage type; default native.", false, "native"},
         {"fish_audio.codec_weight_type", "native|f32|f16|q8_0", "Codec conv/matmul weight storage type; default native.", false, "native"},
         {"fish_audio.codec_encoder_bf16_compute", "true|false", "Use BF16 reference-encoder arithmetic on CUDA with F16/BF16 codec weights; default false. Decoding is unchanged.", false, "false"},
+        {"fish_audio.codec_fused_snake", "true|false", "Load the codec decoder's snakes with 1/alpha, so CUDA fuses each snake into one kernel; the audio differs from the division by rounding only. Default true on CUDA, false on other backends.", false},
         {"fish_audio.ar_graph_arena_mb", "int", "AR runtime graph arena size in MiB; default 512.", false, "512", "1"},
         {"fish_audio.ar_weight_context_mb", "int", "AR weight context size in MiB; default 32.", false, "32", "1"},
         {"fish_audio.codec_graph_arena_mb", "int", "Codec encode/decode graph arena size in MiB; default 512.", false, "512", "1"},
         {"fish_audio.codec_weight_context_mb", "int", "Codec weight context size in MiB; default 32.", false, "32", "1"},
+        {"fish_audio.codec_window_frames", "int", "Offline codec decode window in frames; bounds codec device memory by the window. 0 decodes the whole generation in one graph; default 0. Try 32 where the whole decode does not fit on the device.", false, "0", "0"},
+        {"fish_audio.codec_overlap", "true|false", "Decode offline codec windows on a worker while the AR model generates; needs codec_window_frames > 0. Default false.", false, "false"},
     };
     return out;
 }

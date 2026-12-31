@@ -1,5 +1,7 @@
 #include "config.h"
+#include "cors.h"
 #include "http.h"
+#include "omp_threads.h"
 #include "runtime.h"
 #include "parallel_runtime.h"
 #include "parallel_http.h"
@@ -165,6 +167,11 @@ void print_help() {
         << "  --device-name <name>             select backend device by ggml name (e.g. CUDA0) or unique description substring\n"
         << "  --list-devices                   list available backend devices and exit; add --json\n"
         << "                                   for PCI ids and free/total memory as JSON\n"
+        << "  --output-gain-db <dB>            Output gain; default 0 (no processing)\n"
+        << "  --peak-policy <policy>           hard_clip (default) or lookahead\n"
+        << "  --ceiling-dbfs <dBFS>            Lookahead ceiling; default -1\n"
+        << "  --threads <n>                    GGML and OpenMP threads; default 4, matching the CLI\n"
+        << "  --eager-load-thread              load each startup model on a temporary thread (serial CPU server only)\n"
         << "  --busy-timeout-ms <ms>           fail a request with 503 when the model has been\n"
         << "                                   busy this long; default 300000, 0 disables\n"
         << "  --max-loaded-models <n>          keep at most n models resident in memory, unloading\n"
@@ -182,8 +189,8 @@ void print_help() {
         << "  --voice-dir <directory>          override the shared reference voice library directory\n"
         << "  --frontend-listener <name>       opt-in frontend transport listener, e.g. https or websocket\n"
         << "  --frontend-option key=value      listener-specific option; may be repeated\n"
-        << "  --cors-origins \"*\"              experimental; disabled by default. Allows browser\n"
-        << "                                   requests from any origin for trusted local demos only\n"
+        << "  --cors-origins <origins>         experimental; disabled by default. Use \"*\" or a\n"
+        << "                                   comma-separated list of http(s)://host[:port] origins\n"
         << "  --load-progress 0|1              with --log/--log-file, emit model-load progress keys\n"
         << "                                   (runtime.load.phase, <store>.weights.upload_progress,\n"
         << "                                   server.load.progress); default 0 (no new log lines)\n"
@@ -289,6 +296,11 @@ int main(int argc, char ** argv) {
         if (!config_path.has_value() && !has_arg(argc, argv, "--model")) {
             config.lazy_load = true;
         }
+        config.audio_output = minitts::cli::audio_output_options_from_cli(argc, argv, config.audio_output);
+        for (auto & model : config.models) {
+            if (model.audio_output)
+                model.audio_output = minitts::cli::audio_output_options_from_cli(argc, argv, *model.audio_output);
+        }
         if (ui_requested) {
             config.ui_enabled = true;
             config.ui_requested = true;
@@ -380,15 +392,20 @@ int main(int argc, char ** argv) {
         }
         minitts::server::apply_model_cli_options(config, argc, argv);
         minitts::server::resolve_server_devices(config);
+        if (has_arg(argc, argv, "--eager-load-thread")) {
+            config.eager_load_thread = true;
+        }
+        if (config.eager_load_thread && (parallel_jobs || config.backend != engine::core::BackendType::Cpu)) {
+            throw std::runtime_error("eager_load_thread requires the CPU backend without --parallel-jobs");
+        }
         if (config.frontend_listener.empty() && !config.frontend_options.empty()) {
             throw std::runtime_error("--frontend-option requires --frontend-listener");
         }
-        if (!(config.cors_origins == "*" || config.cors_origins == "")) {
-            throw std::runtime_error("--cors-origins must be '*' (allow all origins) or '' (disabled)");
-        }
+        (void) minitts::server::CorsOriginPolicy::parse(config.cors_origins);
         if (config.threads <= 0) {
             throw std::runtime_error("--threads must be positive");
         }
+        minitts::server::apply_omp_num_threads(config.threads);
         if (config.busy_timeout_ms < 0) {
             throw std::runtime_error("--busy-timeout-ms must be >= 0 (0 disables the guard)");
         }

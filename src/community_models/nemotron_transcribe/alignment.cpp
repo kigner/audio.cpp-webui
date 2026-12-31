@@ -5,7 +5,9 @@
 // NumPy and PyTorch, and the fused ones are explicit std::fma calls.
 // numpy_log, pairwise_sum and torch_linspace reproduce NumPy and PyTorch routines, and
 // linear_sum_assignment ports SciPy's (BSD 3-Clause; THIRD_PARTY_NOTICES.md).
+#include "engine/framework/text/word_segmentation.h"
 #include "engine/community_models/nemotron_transcribe/alignment.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/framework/decoders/ctc_host_decoder.h"
 
 #include <sentencepiece_processor.h>
@@ -21,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 
 namespace engine::models::nemotron_transcribe::timestamps {
 namespace {
@@ -44,47 +47,6 @@ void require_log_values(const float* data, size_t count) {
             return std::isnan(value) || value == std::numeric_limits<float>::infinity();
         }))
         throw std::invalid_argument("alignment: invalid log probabilities");
-}
-
-// Decodes the UTF-8 code point at text[i] and its byte length; an invalid byte is itself (length
-// 1).
-uint32_t
-code_point_at(const std::string& text, size_t i, size_t& length) {
-    const auto byte = [&](size_t k) { return static_cast<unsigned char>(text[k]); };
-    const unsigned char b0 = byte(i);
-    length = 1;
-    if (b0 < 0x80)
-        return b0;
-    size_t n = 0;
-    uint32_t cp = 0;
-    if ((b0 & 0xe0) == 0xc0 && b0 >= 0xc2)
-        n = 2, cp = b0 & 0x1f;
-    else if ((b0 & 0xf0) == 0xe0)
-        n = 3, cp = b0 & 0x0f;
-    else if ((b0 & 0xf8) == 0xf0 && b0 <= 0xf4)
-        n = 4, cp = b0 & 0x07;
-    else
-        return 0xfffd;
-    if (i + n > text.size())
-        return 0xfffd;
-    for (size_t k = 1; k < n; ++k) {
-        if ((byte(i + k) & 0xc0) != 0x80)
-            return 0xfffd;
-        cp = (cp << 6) | (byte(i + k) & 0x3f);
-    }
-    if ((n == 3 && (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))) ||
-        (n == 4 && (cp < 0x10000 || cp > 0x10ffff)))
-        return 0xfffd;
-    length = n;
-    return cp;
-}
-
-// Python str.isspace().
-bool
-python_space(uint32_t cp) {
-    return (cp >= 0x09 && cp <= 0x0d) || (cp >= 0x1c && cp <= 0x20) || cp == 0x85 || cp == 0xa0 ||
-           cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 ||
-           cp == 0x202f || cp == 0x205f || cp == 0x3000;
 }
 
 // The digit zeros of Unicode 15.0 general category Nd (Python's \d and int()); each starts a run of
@@ -114,12 +76,10 @@ bool
 speaker_tag_at(const std::string& text, size_t i, size_t& end, int& tag) {
     if (text[i] != '<')
         return false;
-    size_t j = i + 1, length = 1;
+    size_t j = i + 1;
     const auto next = [&]() {
-        if (j >= text.size())
-            return uint32_t(0);
-        const uint32_t cp = code_point_at(text, j, length);
-        j += length;
+        char32_t cp = 0;
+        j += text::try_decode_first(std::string_view(text).substr(j), cp);
         return cp;
     };
     uint32_t cp = next();
@@ -181,26 +141,6 @@ join_words(const std::vector<std::string>& words) {
 
 }  // namespace
 
-std::vector<std::string>
-split_whitespace(const std::string& text) {
-    std::vector<std::string> words;
-    std::string current;
-    for (size_t i = 0; i < text.size();) {
-        size_t length = 1;
-        const uint32_t cp = code_point_at(text, i, length);
-        if (python_space(cp)) {
-            if (!current.empty())
-                words.push_back(std::move(current)), current.clear();
-        } else {
-            current.append(text, i, length);
-        }
-        i += length;
-    }
-    if (!current.empty())
-        words.push_back(std::move(current));
-    return words;
-}
-
 std::string
 clean_sot_transcript(
     const std::string& transcript, const std::vector<std::string>& special_tokens) {
@@ -216,46 +156,30 @@ clean_sot_transcript(
         replaced.append(text, cursor, std::string::npos);
         text = std::move(replaced);
     }
-    return join_words(split_whitespace(text));
+    return join_words(text::split_words(text));
 }
 
 std::vector<TranscriptWord>
 parse_sot_words(const std::string& transcript) {
-    // Em dashes separate words.
-    std::string text;
-    for (size_t cursor = 0;;) {
-        const size_t at = transcript.find("\xE2\x80\x94", cursor);
-        text.append(transcript, cursor, at == std::string::npos ? std::string::npos : at - cursor);
-        if (at == std::string::npos)
-            break;
-        text += ' ';
-        cursor = at + 3;
-    }
-    // re.split: the parts between tags and the tags.
-    std::vector<std::pair<std::string, int>> parts;  // text, tag in force after it (-2 = none)
-    size_t cursor = 0;
-    for (size_t i = 0; i < text.size(); ++i) {
-        size_t end = 0;
-        int tag = 0;
-        if (speaker_tag_at(text, i, end, tag)) {
-            parts.emplace_back(text.substr(cursor, i - cursor), tag);
-            cursor = end;
-            i = end - 1;
-        }
-    }
-    parts.emplace_back(text.substr(cursor), -2);
-    int tag = parts.size() == 1 ? 0 : -1;
     std::vector<TranscriptWord> words;
-    for (const auto& [part, next] : parts) {
-        for (auto& text_word : split_whitespace(part)) {
-            TranscriptWord word;
-            word.word = std::move(text_word);
-            word.tag = tag;
-            word.index = static_cast<int>(words.size());
-            words.push_back(std::move(word));
+    const auto append = [&](std::string_view segment, int speaker) {
+        for (auto& word : text::split_words(segment, text::WordSplit::Whitespace, U"\u2014")) {
+            words.push_back({std::move(word), speaker, static_cast<int>(words.size())});
         }
-        tag = next;
+    };
+    const std::string_view input = transcript;
+    size_t cursor = 0;
+    int speaker = -1;
+    for (size_t i = 0; i < input.size(); ++i) {
+        size_t end = 0;
+        int next = 0;
+        if (!speaker_tag_at(transcript, i, end, next)) continue;
+        append(input.substr(cursor, i - cursor), speaker);
+        speaker = next;
+        cursor = end;
+        i = end - 1;
     }
+    append(input.substr(cursor), cursor == 0 ? 0 : speaker);
     return words;
 }
 
@@ -266,9 +190,8 @@ speaker_label(int tag) {
 
 namespace {
 
-struct CodePointRange {
-    uint32_t first, last;
-};
+// NeMo pins Unicode 15.1 for timestamp units. Newer Unicode categories change unit boundaries.
+using CodePointRange = text::CodepointRange;
 #include "timestamp_unit_tables.inc"
 
 template <size_t N>
@@ -277,36 +200,6 @@ in_ranges(const CodePointRange (&table)[N], uint32_t cp) {
     const auto* it = std::upper_bound(
         table, table + N, cp, [](uint32_t c, const CodePointRange& r) { return c < r.first; });
     return it != table && cp <= (it - 1)->last;
-}
-
-std::vector<uint32_t>
-code_points(const std::string& text) {
-    std::vector<uint32_t> out;
-    for (size_t i = 0; i < text.size();) {
-        size_t length = 1;
-        out.push_back(code_point_at(text, i, length));
-        i += length;
-    }
-    return out;
-}
-
-void
-append_utf8(std::string& out, uint32_t cp) {
-    if (cp < 0x80) {
-        out += static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        out += static_cast<char>(0xc0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3f));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xe0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-        out += static_cast<char>(0x80 | (cp & 0x3f));
-    } else {
-        out += static_cast<char>(0xf0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-        out += static_cast<char>(0x80 | (cp & 0x3f));
-    }
 }
 
 // NeMo's event tag: `<[^<>]+>` over the whole word.
@@ -328,11 +221,13 @@ joined(const std::vector<std::string>& parts) {
 std::vector<std::string>
 lexical_characters(const std::string& text) {
     std::vector<std::string> out;
-    for (uint32_t cp : code_points(text))
-        if (in_ranges(kLexical, cp)) {
-            out.emplace_back();
-            append_utf8(out.back(), cp);
-        }
+    for (std::string_view rest = text; !rest.empty();) {
+        char32_t cp = 0xfffd;
+        const auto width = std::max<size_t>(1, text::try_decode_first(rest, cp));
+        if (in_ranges(kLexical, cp))
+            out.emplace_back(rest.substr(0, width));
+        rest.remove_prefix(width);
+    }
     return out;
 }
 
@@ -342,7 +237,9 @@ timestamp_script(const std::vector<TranscriptWord>& words) {
     for (const auto& w : words) {
         if (event_tag(w.word))
             continue;
-        for (uint32_t cp : code_points(w.word)) {
+        for (std::string_view rest = w.word; !rest.empty();) {
+            char32_t cp = 0xfffd;
+            rest.remove_prefix(std::max<size_t>(1, text::try_decode_first(rest, cp)));
             ko = ko || in_ranges(kHangul, cp);
             ja = ja || in_ranges(kKana, cp);
             zh = zh || in_ranges(kHan, cp);
@@ -377,9 +274,11 @@ timestamp_units(const std::vector<TranscriptWord>& words) {
         }
         const size_t first = out.size();
         std::string prefix;  // punctuation before the word's first unit
-        for (uint32_t cp : code_points(word.word)) {
-            std::string character;
-            append_utf8(character, cp);
+        for (std::string_view rest = word.word; !rest.empty();) {
+            char32_t cp = 0xfffd;
+            const auto width = text::try_decode_first(rest, cp);
+            const std::string character = width ? std::string(rest.substr(0, width)) : "\xef\xbf\xbd";
+            rest.remove_prefix(width ? width : 1);
             if (kind == UnitKind::cluster && out.size() > first && in_ranges(kMark, cp)) {
                 out.back().word += character;
                 out.back().display += character;

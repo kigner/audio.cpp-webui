@@ -1,4 +1,5 @@
 #include "engine/models/owsm/model.h"
+#include "engine/models/owsm/language.h"
 
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
@@ -89,12 +90,8 @@ private:
             throw std::runtime_error("OWSM v4 requires audio input");
         }
         const auto started = std::chrono::steady_clock::now();
-        auto language = runtime::find_option(request.options, {"language"}).value_or("eng");
-        const auto target = runtime::find_option(request.options, {"target_language"});
-        auto language_token = language == "auto" ? -1 : assets_->token_id("<" + language + ">");
-        const auto task_token = target.has_value()
-            ? assets_->token_id("<st_" + *target + ">")
-            : assets_->token_id("<asr>");
+        auto [language, target, language_token, task_token] =
+            engine::models::owsm::language_prompt(request.options, *assets_);
         const bool timestamps = runtime::parse_bool_option(
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"),
             "return_timestamps");
@@ -104,10 +101,10 @@ private:
         const auto max_tokens = runtime::parse_i64_option(request.options, {"max_tokens"}).value_or(0);
         const auto beam_size = runtime::parse_i64_option(request.options, {"num_beams", "beam_size"}).value_or(1);
         if (beam_size < 1 || beam_size > assets_->config.vocabulary_size) {
-            throw std::runtime_error("OWSM v4 num_beams must be positive and no larger than the vocabulary");
+            throw runtime::InvalidRequestError("OWSM v4 num_beams must be positive and no larger than the vocabulary");
         }
         if (max_tokens < 0 || max_tokens > assets_->config.max_decode_tokens) {
-            throw std::runtime_error("OWSM v4 max_tokens must be between 0 and 374");
+            throw runtime::InvalidRequestError("OWSM v4 max_tokens must be between 0 and 374");
         }
 
         const auto & input = *request.audio_input;
@@ -127,7 +124,7 @@ private:
         }
         const auto seconds = audio::parse_audio_chunk_seconds_override(request.options).value_or(30.0F);
         if (!std::isfinite(seconds) || seconds <= 0.0F || seconds > 30.0F) {
-            throw std::runtime_error("OWSM v4 audio_chunk_duration_sec must be positive and at most 30");
+            throw runtime::InvalidRequestError("OWSM v4 audio_chunk_duration_sec must be positive and at most 30");
         }
         if (mode == audio::AudioChunkMode::None &&
             mono.size() > static_cast<size_t>(assets_->config.max_audio_samples)) {
@@ -253,6 +250,13 @@ private:
                 "chunk=" + std::to_string(chunk.index) +
                 " samples=" + std::to_string(chunk.valid_samples) +
                 " tokens=" + std::to_string(decoded.tokens.size()));
+        }
+        if (input.sample_rate != 16000) {
+            const double scale = static_cast<double>(input.sample_rate) / 16000;
+            for (auto & segment : result.speech_segments) {
+                segment.span.start_sample = std::llround(segment.span.start_sample * scale);
+                segment.span.end_sample = std::llround(segment.span.end_sample * scale);
+            }
         }
         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
         return result;

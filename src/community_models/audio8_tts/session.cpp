@@ -1,4 +1,5 @@
 #include "engine/community_models/audio8_tts/session.h"
+#include "engine/framework/runtime/language.h"
 
 #include "engine/framework/audio/wav_reader.h"
 #include "engine/framework/debug/profiler.h"
@@ -12,6 +13,7 @@
 #include "engine/community_models/audio8_tts/ar.h"
 #include "engine/community_models/audio8_tts/codec.h"
 #include "engine/community_models/audio8_tts/generator.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -128,7 +130,7 @@ Audio8TtsGenerationOptions generation_options_from_request(const runtime::TaskRe
     Audio8TtsGenerationOptions options;
     if (const auto value = runtime::parse_i64_option(request.options, {"max_tokens", "max_new_tokens"})) {
         if (*value < 0) {
-            throw std::runtime_error("Audio8 TTS max_tokens must be non-negative");
+            throw runtime::InvalidRequestError("Audio8 TTS max_tokens must be non-negative");
         }
         if (*value > 0) {
             options.max_new_tokens = *value;
@@ -144,27 +146,18 @@ Audio8TtsGenerationOptions generation_options_from_request(const runtime::TaskRe
         throw std::runtime_error("Audio8 TTS max_tokens must be positive after default resolution");
     }
     if (options.text_chunk_size <= 0) {
-        throw std::runtime_error("Audio8 TTS text_chunk_size must be positive");
+        throw runtime::InvalidRequestError("Audio8 TTS text_chunk_size must be positive");
     }
     if (!(options.top_p > 0.0F && options.top_p <= 1.0F)) {
-        throw std::runtime_error("Audio8 TTS top_p must be in (0, 1]");
+        throw runtime::InvalidRequestError("Audio8 TTS top_p must be in (0, 1]");
     }
     if (options.top_k <= 0) {
-        throw std::runtime_error("Audio8 TTS top_k must be positive");
+        throw runtime::InvalidRequestError("Audio8 TTS top_k must be positive");
     }
     if (!(options.temperature > 0.0F && options.temperature < 2.0F)) {
-        throw std::runtime_error("Audio8 TTS temperature must be in (0, 2)");
+        throw runtime::InvalidRequestError("Audio8 TTS temperature must be in (0, 2)");
     }
     return options;
-}
-
-std::string lower_ascii(std::string value) {
-    std::transform(
-        value.begin(),
-        value.end(),
-        value.begin(),
-        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return value;
 }
 
 bool valid_reference_id_char(unsigned char ch) {
@@ -185,7 +178,7 @@ void validate_reference_id(const std::string & id) {
 }
 
 bool is_supported_saved_reference_audio(const fs::path & path) {
-    return lower_ascii(path.extension().string()) == ".wav";
+    return engine::io::lowercase_ascii(path.extension().string()) == ".wav";
 }
 
 std::vector<fs::path> collect_saved_reference_audio_files(const fs::path & directory) {
@@ -286,21 +279,21 @@ std::vector<Audio8TtsReference> multi_reference_cond_from_options(
     }
     const auto root = engine::io::json::parse(*value);
     if (!root.is_array()) {
-        throw std::runtime_error("Audio8 TTS multi_reference_cond must be a JSON array");
+        throw runtime::InvalidRequestError("Audio8 TTS multi_reference_cond must be a JSON array");
     }
     std::vector<Audio8TtsReference> references;
     references.reserve(root.as_array().size());
     for (const auto & item : root.as_array()) {
         if (!item.is_object()) {
-            throw std::runtime_error("Audio8 TTS multi_reference_cond entries must be objects");
+            throw runtime::InvalidRequestError("Audio8 TTS multi_reference_cond entries must be objects");
         }
         const auto audio_path = engine::io::json::require_string(item, "audio");
         const auto text = engine::io::json::require_string(item, "text");
         if (audio_path.empty()) {
-            throw std::runtime_error("Audio8 TTS multi_reference_cond audio path must not be empty");
+            throw runtime::InvalidRequestError("Audio8 TTS multi_reference_cond audio path must not be empty");
         }
         if (text.empty()) {
-            throw std::runtime_error("Audio8 TTS multi_reference_cond text must not be empty");
+            throw runtime::InvalidRequestError("Audio8 TTS multi_reference_cond text must not be empty");
         }
         references.push_back(Audio8TtsReference{
             read_saved_reference_audio(audio_path),
@@ -308,19 +301,6 @@ std::vector<Audio8TtsReference> multi_reference_cond_from_options(
             {}});
     }
     return references;
-}
-
-std::optional<std::string> extract_request_language(const runtime::TaskRequest & request) {
-    if (request.text_input.has_value() && !request.text_input->language.empty()) {
-        return request.text_input->language;
-    }
-    if (request.voice.has_value() && request.voice->style.has_value() && request.voice->style->language.has_value()) {
-        return request.voice->style->language;
-    }
-    if (const auto lang = runtime::find_option(request.options, {"language", "lang"})) {
-        return *lang;
-    }
-    return std::nullopt;
 }
 
 // omnivoice/session.cpp:155 — crossfade helper for pseudo-streaming merge
@@ -382,6 +362,10 @@ Audio8TtsSession::Audio8TtsSession(
       contract_(require_contract(std::move(contract))),
       reference_cache_(resolve_reference_cache_slots(this->options())) {
     runtime::validate_spec_backed_session_options(this->options(), *contract_, kFamily, "Audio8 TTS");
+    if (const auto value = runtime::find_option(
+            options.options, {"audio8_tts.incremental_streaming", "incremental_streaming"})) {
+        incremental_streaming_ = runtime::parse_bool_option(*value, "audio8_tts.incremental_streaming");
+    }
     // Voice cloning reuses the TTS path; references only switch the prompt form
     // (processing_arktts.py:_prompt_segments).
     if ((task_.task != runtime::VoiceTaskKind::Tts &&
@@ -453,7 +437,7 @@ void Audio8TtsSession::prepare(const runtime::SessionPreparationRequest & reques
     }
     if (const auto value = runtime::parse_i64_option(request.options, {"max_tokens", "max_new_tokens"})) {
         if (*value < 0) {
-            throw std::runtime_error("Audio8 TTS max_tokens must be non-negative");
+            throw runtime::InvalidRequestError("Audio8 TTS max_tokens must be non-negative");
         }
         if (*value > 0) {
             defaults.generation.max_new_tokens = *value;
@@ -498,7 +482,7 @@ Audio8TtsRequest Audio8TtsSession::make_request(const runtime::TaskRequest & req
         throw std::runtime_error("Audio8 TTS request text must not be empty");
     }
     // Apply the shared language-aware Chinese-script policy to text and references.
-    const auto language = extract_request_language(request);
+    const auto language = runtime::script_language(request);
     out.text = engine::text::maybe_convert_traditional_to_simplified_opt(out.text, language);
     for (auto & ref : out.references) {
         ref.text = engine::text::maybe_convert_traditional_to_simplified_opt(ref.text, language);
@@ -608,6 +592,9 @@ void Audio8TtsSession::start_stream(const runtime::TaskRequest & request) {
         throw std::runtime_error("Audio8 TTS start_stream requires a streaming session");
     }
     reset();
+    if (incremental_streaming_) {
+        stream_mem_saver_ = mem_saver_from_options(options());
+    }
     initialize_streaming_request(request);
     stream_started_ = true;
 }
@@ -615,6 +602,9 @@ void Audio8TtsSession::start_stream(const runtime::TaskRequest & request) {
 std::optional<runtime::StreamEvent> Audio8TtsSession::next_stream_event() {
     if (!stream_started_) {
         throw std::runtime_error("Audio8 TTS streaming has not been started");
+    }
+    if (incremental_streaming_) {
+        return next_incremental_event();
     }
     if (stream_chunk_index_ >= stream_text_chunks_.size()) {
         return std::nullopt;
@@ -630,6 +620,48 @@ std::optional<runtime::StreamEvent> Audio8TtsSession::next_stream_event() {
         {},
     });
     return event;
+}
+
+std::optional<runtime::StreamEvent> Audio8TtsSession::next_incremental_event() {
+    try {
+        while (stream_chunk_index_ < stream_text_chunks_.size()) {
+            const bool first = !segment_started_;
+            if (first) {
+                stream_request_->text = stream_text_chunks_[stream_chunk_index_];
+                segment_started_ = true;
+                generator_->begin_segment(*stream_request_, stream_reference_codes_, stream_previous_turn_);
+            }
+            auto audio = generator_->next_audio();
+            if (!audio) {
+                finish_segment();
+                continue;
+            }
+            // Named events carry raw PCM. The first block contains the entire
+            // fade-in (or all samples of a short segment).
+            if (first) {
+                append_cross_faded_chunk(stream_merged_audio_, *audio);
+            } else {
+                runtime::append_audio_buffer(stream_merged_audio_, *audio);
+            }
+            runtime::StreamEvent event;
+            event.named_audio_outputs.push_back({
+                "chunk_" + std::to_string(stream_event_index_++), std::move(*audio), {},
+            });
+            return event;
+        }
+        return std::nullopt;
+    } catch (...) {
+        reset();
+        throw;
+    }
+}
+
+void Audio8TtsSession::finish_segment() {
+    if (++stream_chunk_index_ < stream_text_chunks_.size()) {
+        stream_previous_turn_ = Audio8TtsConversationTurn{stream_request_->text, generator_->segment_codes()};
+    }
+    generator_->reset_segment(stream_mem_saver_);
+    segment_started_ = false;
 }
 
 void Audio8TtsSession::set_stream_event_sink(runtime::StreamEventCallback sink) {
@@ -650,6 +682,11 @@ runtime::TaskResult Audio8TtsSession::finish_stream() {
 }
 
 void Audio8TtsSession::reset() {
+    if (segment_started_) {
+        generator_->reset_segment(stream_mem_saver_);
+        segment_started_ = false;
+    }
+    stream_event_index_ = 0;
     stream_request_.reset();
     stream_text_chunks_.clear();
     stream_reference_codes_.clear();
@@ -709,7 +746,7 @@ runtime::TaskResult Audio8TtsSession::finalize() {
 
 void Audio8TtsSession::initialize_streaming_request(const runtime::TaskRequest & request) {
     // omnivoice/session.cpp:744 — make_request, encode reference once, plan chunks, reserve
-    stream_language_ = extract_request_language(request);
+    stream_language_ = runtime::script_language(request);
     auto arktts_request = make_request(request);
 
     // Resolve reference codes once — mirror offline run() caching

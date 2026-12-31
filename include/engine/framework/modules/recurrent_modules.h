@@ -1,10 +1,18 @@
 #pragma once
 
 #include "engine/framework/core/module.h"
+#include "engine/framework/modules/linear_module.h"
 
 #include <vector>
 
 namespace engine::modules {
+
+struct GRUCellWeights {
+    LinearWeights input;
+    LinearWeights recurrent;
+    int64_t input_size = 0;
+    int64_t hidden_size = 0;
+};
 
 struct LSTMCellConfig {
     int64_t input_size = 0;
@@ -23,6 +31,8 @@ struct LSTMCellOutputs {
     core::TensorValue cell;
 };
 
+enum class LSTMSequenceAssembly { Concat, DirectWrite };
+
 struct LSTMSequenceConfig {
     int64_t input_size = 0;
     int64_t hidden_size = 0;
@@ -32,6 +42,7 @@ struct LSTMSequenceConfig {
     // Put the non-activation operand first in commutative gate multiplies so
     // backends can fuse a following sigmoid with the multiply.
     bool fusion_friendly_gate_mul = false;
+    LSTMSequenceAssembly assembly = LSTMSequenceAssembly::Concat;
 };
 
 struct LSTMSequenceWeights {
@@ -88,6 +99,30 @@ struct BidirectionalLSTMWeights {
     LSTMCellWeights forward;
     LSTMCellWeights reverse;
 };
+
+// Original cell parameters plus pre-summed biases for single-add LSTM graphs.
+struct CombinedBiasLSTMWeights {
+    BidirectionalLSTMWeights cells;
+    core::TensorValue forward_bias;
+    core::TensorValue reverse_bias;
+    int64_t input_size = 0;
+    int64_t hidden_size = 0;
+};
+
+// Masked rows reset the state for padded sequences, or carry it across streaming blocks.
+enum class LSTMPadding { Reset, Carry };
+enum class LSTMConcatOrder { Sequential, Balanced };
+
+LSTMSequenceOutputs build_combined_bias_lstm(
+    core::ModuleBuildContext & ctx,
+    const core::TensorValue & input,
+    const CombinedBiasLSTMWeights & weights,
+    bool reverse,
+    const core::TensorValue & initial_hidden,
+    const core::TensorValue & initial_cell,
+    const core::TensorValue * valid_mask,
+    LSTMPadding padding,
+    LSTMConcatOrder order);
 
 struct BidirectionalLSTMOutputs {
     core::TensorValue sequence;

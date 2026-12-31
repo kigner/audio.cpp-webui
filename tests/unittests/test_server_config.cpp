@@ -875,6 +875,50 @@ void test_idle_unload_ms_defaults_and_overrides() {
         "idle_unload_ms is read from the config");
 }
 
+void test_cancel_on_disconnect_defaults_and_overrides() {
+    const auto root = make_temp_root();
+
+    const auto load = [&](const std::string & name, const std::string & fields) {
+        return minitts::server::load_server_config(write_config(root, name, "{" + fields + kMinimalModel + "}"));
+    };
+
+    auto by_default = load("cancel_default.json", "");
+    require(!by_default.cancels_on_disconnect(), "cancel_on_disconnect is off when omitted");
+    // What --ui does after the config file is read.
+    by_default.ui_enabled = by_default.ui_requested = true;
+    require(by_default.cancels_on_disconnect(), "--ui turns cancel_on_disconnect on");
+
+    require(load("cancel_ui.json", R"("ui": true,)").cancels_on_disconnect(), "ui=true turns it on");
+    require(!load("cancel_no_ui.json", R"("ui": false,)").cancels_on_disconnect(), "ui=false leaves it off");
+    require(load("cancel_on.json", R"("cancel_on_disconnect": true,)").cancels_on_disconnect(),
+            "cancel_on_disconnect=true needs no UI");
+    require(!load("cancel_off.json", R"("ui": true, "cancel_on_disconnect": false,)").cancels_on_disconnect(),
+            "an explicit false wins over the UI");
+}
+
+void test_stream_send_timeout_ms_defaults_and_overrides() {
+    const auto root = make_temp_root();
+
+    const auto load = [&](const std::string & name, const std::string & fields) {
+        return minitts::server::load_server_config(write_config(root, name, "{" + fields + kMinimalModel + "}"));
+    };
+
+    require(load("send_timeout_default.json", "").stream_send_timeout_ms == 0,
+            "stream_send_timeout_ms is off when omitted");
+    require(load("send_timeout_set.json", R"("stream_send_timeout_ms": 30000,)").stream_send_timeout_ms == 30000,
+            "stream_send_timeout_ms is read from the config");
+
+    for (const std::string value : {"-1", "1.5", "\"30000\"", "4294967296"}) {
+        bool rejected = false;
+        try {
+            (void) load("send_timeout_bad.json", "\"stream_send_timeout_ms\": " + value + ",");
+        } catch (const std::runtime_error & error) {
+            rejected = std::string(error.what()).find("stream_send_timeout_ms") != std::string::npos;
+        }
+        require(rejected, "stream_send_timeout_ms " + value + " is rejected");
+    }
+}
+
 void test_negative_idle_unload_ms_is_rejected() {
     const auto root = make_temp_root();
     const auto config_path = write_config(
@@ -1458,6 +1502,38 @@ void test_device_name_selection_in_server_config() {
     }
 }
 
+void test_audio_output_policy() {
+    const auto root = make_temp_root();
+    const auto path = write_config(root, "audio-output.json", R"JSON({
+        "output_gain_db": 6, "peak_policy": "lookahead", "ceiling_dbfs": -2,
+        "models": [
+            {"id":"inherited","family":"pocket_tts","path":"a.gguf"},
+            {"id":"overridden","family":"pocket_tts","path":"b.gguf","output_gain_db":0,"peak_policy":"hard_clip"}
+        ]
+    })JSON");
+    const auto config = minitts::server::parse_server_config(path);
+    require(config.audio_output.output_gain_db == 6 && config.audio_output.ceiling_dbfs == -2,
+        "server output defaults parsed");
+    require(!config.models[0].audio_output && !config.models[1].audio_output->enabled(),
+        "models inherit server defaults or explicitly disable processing");
+    require(config.models[1].audio_output->ceiling_dbfs == -2,
+        "per-model fields inherit the remaining server output settings");
+    auto configured = config.models[1];
+    auto replacement = config.models[1];
+    replacement.audio_output.reset();
+    minitts::server::inherit_configured_model_fields(configured, replacement);
+    require(replacement.audio_output.has_value(), "reload retains configured output settings");
+    for (const auto & body : {R"({"ui_management":true,"models":[],"ceiling_dbfs":1})",
+                             R"({"ui_management":true,"models":[],"output_gain_db":1e39})",
+                             R"({"ui_management":true,"models":[],"peak_policy":"unknown"})"}) {
+        const auto invalid = write_config(root, "invalid-output.json", body);
+        bool rejected = false;
+        try { (void) minitts::server::parse_server_config(invalid); }
+        catch (const std::exception &) { rejected = true; }
+        require(rejected, "invalid output processing fails at startup");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1466,6 +1542,18 @@ int main() {
         test_model_cli_overrides();
         test_model_cli_noop_and_errors();
         {
+            require(minitts::server::ServerConfig{}.threads == 4, "server threads default matches CLI");
+            const auto root = make_temp_root();
+            const auto omitted = write_config(root, "default-threads.json",
+                R"({"ui_management":true,"models":[]})");
+            require(minitts::server::load_server_config(omitted).threads == 4,
+                "omitted JSON threads keeps default 4");
+            const auto explicit_one = write_config(root, "explicit-threads.json",
+                R"({"threads":1,"ui_management":true,"models":[]})");
+            require(minitts::server::load_server_config(explicit_one).threads == 1,
+                "explicit thread count is preserved");
+        }
+        {
             const auto root = make_temp_root();
             const auto path = write_config(root, "implementation.json", R"({"backend":"hip","backend_impl":"gfx1151_v1","ui_management":true,"models":[]})");
             const auto config = minitts::server::load_server_config(path);
@@ -1473,6 +1561,7 @@ int main() {
             require(config.backend_impl == "gfx1151_v1", "backend implementation selection");
         }
 
+        test_audio_output_policy();
         test_per_model_devices();
         test_device_name_selection_in_server_config();
         test_model_slots();
@@ -1495,6 +1584,8 @@ int main() {
         test_negative_max_loaded_models_is_rejected();
         test_idle_unload_ms_defaults_and_overrides();
         test_negative_idle_unload_ms_is_rejected();
+        test_cancel_on_disconnect_defaults_and_overrides();
+        test_stream_send_timeout_ms_defaults_and_overrides();
         test_min_free_memory_mb_defaults_and_overrides();
         test_negative_min_free_memory_mb_is_rejected();
         test_resample_kernel_cache_mb_defaults_and_overrides();

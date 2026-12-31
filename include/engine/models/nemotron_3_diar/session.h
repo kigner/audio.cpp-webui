@@ -60,6 +60,9 @@ private:
         const DecodeConfig & config,
         bool include_open_turns) const;
     std::vector<float> pre_encode(const FeatureBatch & features);
+    std::vector<float> pre_encode_offline(
+        const std::vector<const std::vector<float> *> & mono,
+        const FeatureBatch & layout);
     std::vector<float> encode(
         const std::vector<float> & embeddings,
         int64_t batch,
@@ -98,9 +101,10 @@ private:
     runtime::StreamEventCallback stream_event_sink_;
     std::chrono::steady_clock::time_point stream_wall_start_{};
     bool stream_started_ = false;
-    size_t graph_arena_bytes_ = 1024ull * 1024ull * 1024ull;
-    size_t weight_context_bytes_ = 1024ull * 1024ull * 1024ull;
+    size_t graph_arena_bytes_ = 64ull * 1024ull * 1024ull;
+    size_t weight_context_bytes_ = 8ull * 1024ull * 1024ull;
     bool use_flash_attention_ = true;
+    int64_t pre_encode_block_frames_ = 0;
 };
 
 }  // namespace engine::models::nemotron_3_diar

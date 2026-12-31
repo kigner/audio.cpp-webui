@@ -1,6 +1,8 @@
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/assets/gguf_metadata.h"
+#include "engine/framework/assets/gguf_mapping.h"
+#include "engine/framework/assets/gguf_metadata_cache.h"
 #include "engine/framework/assets/weight_adapter.h"
 #include "engine/framework/assets/resource_bundle.h"
 #include "engine/framework/io/filesystem.h"
@@ -11,6 +13,7 @@
 #include "gguf.h"
 #include "test_assert.h"
 
+#include <chrono>
 #include <cstring>
 #include <algorithm>
 #include <atomic>
@@ -25,6 +28,79 @@
 #include <vector>
 
 namespace {
+
+void test_gguf_mapping_policy() {
+    using engine::assets::ScopedGgufMapping;
+    using engine::test::require;
+    using Mapping = engine::io::BinaryRangeFile::Mapping;
+    require(ScopedGgufMapping::current() == Mapping::Auto, "GGUF default mapping");
+    {
+        const ScopedGgufMapping full("full");
+        require(ScopedGgufMapping::current() == Mapping::Full, "whole-file override");
+        {
+            const ScopedGgufMapping automatic("auto");
+            require(ScopedGgufMapping::current() == Mapping::Auto, "explicit auto mapping");
+        }
+        const auto other = std::async(std::launch::async, ScopedGgufMapping::current).get();
+        require(other == Mapping::Auto, "mapping leaked across threads");
+        bool rejected = false;
+        try { const ScopedGgufMapping invalid("typo"); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        require(rejected && ScopedGgufMapping::current() == Mapping::Full, "invalid or nested mapping changed policy");
+    }
+#if defined(_WIN32)
+    {
+        const ScopedGgufMapping tensor("tensor");
+        require(ScopedGgufMapping::current() == Mapping::PerView, "per-tensor override");
+    }
+#else
+    bool rejected = false;
+    try { const ScopedGgufMapping tensor("tensor"); }
+    catch (const std::invalid_argument &) { rejected = true; }
+    require(rejected, "tensor mapping needs Windows");
+#endif
+    require(ScopedGgufMapping::current() == Mapping::Auto, "GGUF mapping was not restored");
+}
+
+void test_unaligned_tensor_views() {
+    using engine::io::BinaryRangeFile;
+    using engine::test::require;
+    using Mapping = BinaryRangeFile::Mapping;
+    const auto path = std::filesystem::temp_directory_path() / "audiocpp_tensor_views.bin";
+    constexpr size_t page = 64 * 1024;
+    std::vector<char> bytes(4 * page + 37);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i % 251);
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        require(out.good(), "write tensor view fixture");
+    }
+    for (const auto mode : {Mapping::Auto, Mapping::Full}) {
+        const BinaryRangeFile file(path, mode);
+        require(file.size() == bytes.size(), "mapped file length");
+        const BinaryRangeFile::View tail(file, 3 * page + 13, page + 24);
+#if defined(_WIN32)
+        // Two live views of the same byte alias only with a whole-file mapping.
+        const BinaryRangeFile::View duplicate(file, 3 * page + 13, 1);
+        require((tail.data() == duplicate.data()) == (mode == Mapping::Full), "wrong Windows mapping policy");
+#endif
+        for (const size_t offset : {2 * page + 31, page - 3, page, size_t{0}}) {
+            const BinaryRangeFile::View view(file, offset, page + 5);
+            require(view.size() == page + 5 && std::memcmp(view.data(), bytes.data() + offset, view.size()) == 0,
+                    "unaligned view changed the data");
+        }
+        require(std::memcmp(tail.data(), bytes.data() + 3 * page + 13, tail.size()) == 0,
+                "closing other views invalidated the last tensor");
+        require(BinaryRangeFile::View(file, file.size(), 0).size() == 0, "empty view at EOF");
+        for (const size_t offset : {file.size() - 1, std::numeric_limits<size_t>::max()}) {
+            bool rejected = false;
+            try { (void) BinaryRangeFile::View(file, offset, 2); }
+            catch (const std::out_of_range &) { rejected = true; }
+            require(rejected, "out-of-bounds view accepted");
+        }
+    }
+    std::filesystem::remove(path);
+}
 
 void test_typed_gguf_metadata() {
     using engine::test::require;
@@ -665,6 +741,67 @@ void test_malformed_embedded_sidecars_are_rejected_by_the_name_reader() {
     std::filesystem::remove_all(root);
 }
 
+void test_scoped_gguf_metadata_cache() {
+    const auto root = std::filesystem::temp_directory_path() / "audiocpp_gguf_metadata_cache_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto safetensors = root / "model.safetensors";
+    engine::io::write_safetensors_file(safetensors, {
+                                                        {"weight", "F32", {1}, bytes_for(std::vector<float>{1.0F})},
+                                                    });
+    {
+        std::ofstream output(root / "config.json", std::ios::binary);
+        output << "{}";
+    }
+    const auto write_package = [&](const std::filesystem::path & path, const std::string & family) {
+        const std::string spec_json = R"({"family":")" + family + R"(","sources":[]})";
+        engine::assets::convert_tensor_sources_to_gguf({{safetensors, ""}}, path,
+                                                       engine::assets::TensorStorageType::F16, false, true, root,
+                                                       {{root / "config.json", "config.json"}},
+                                                       engine::assets::GgufEmbeddedModelSpec{family, spec_json});
+    };
+    const auto gguf = root / "model.gguf";
+    const auto package_a = root / "a.gguf";
+    const auto package_b = root / "b.gguf";
+    write_package(package_a, "cache_a");
+    write_package(package_b, "cache_b");
+    engine::test::require_eq(std::filesystem::file_size(package_a), std::filesystem::file_size(package_b),
+                             "fixture packages differ in size");
+    const auto swap_in = [&](const std::filesystem::path & package, std::filesystem::file_time_type modified) {
+        std::filesystem::copy_file(package, gguf, std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::last_write_time(gguf, modified);
+    };
+    const auto family = [&] {
+        const auto spec = engine::assets::read_gguf_embedded_model_spec(gguf);
+        engine::test::require(spec.has_value(), "fixture lost its embedded model spec");
+        return spec->family;
+    };
+
+    std::filesystem::copy_file(package_a, gguf);
+    const auto modified = std::filesystem::last_write_time(gguf);
+    {
+        engine::assets::ScopedGgufMetadataCache outer;
+        {
+            engine::assets::ScopedGgufMetadataCache inner;
+            engine::test::require_eq(family(), std::string("cache_a"), "first read in scope");
+            engine::test::require_eq(engine::assets::gguf_embedded_sidecar_names(gguf).size(), size_t{1},
+                                     "first sidecar read in scope");
+        }
+        swap_in(package_b, modified);
+        engine::test::require_eq(family(), std::string("cache_a"),
+                                 "an inner scope ending dropped the cache the outer scope still holds");
+        engine::test::require(engine::assets::gguf_has_embedded_sidecars(gguf), "cached sidecar presence");
+
+        swap_in(package_b, modified + std::chrono::seconds(10));
+        engine::test::require_eq(family(), std::string("cache_b"),
+                                 "a file with a new modification time was served from the cache");
+    }
+    swap_in(package_a, modified + std::chrono::seconds(10));
+    engine::test::require_eq(family(), std::string("cache_a"), "a read after the scope ended was served from the cache");
+
+    std::filesystem::remove_all(root);
+}
+
 void test_weight_adapter_conversion() {
     using namespace engine;
     const auto root = std::filesystem::temp_directory_path() / "audiocpp_gguf_adapter_test";
@@ -867,9 +1004,15 @@ void test_weight_norm_folded_source_uses_direct_backend_upload() {
 int main() {
     try {
         engine::io::json::enable_serialized_json_parsing();
+        test_gguf_mapping_policy();
+        test_unaligned_tensor_views();
         test_typed_gguf_metadata();
         test_safetensors_to_gguf_roundtrip();
         test_concurrent_storage_release();
+        {
+            const engine::assets::ScopedGgufMapping full("full");
+            test_concurrent_storage_release();
+        }
         test_extensionless_tensor_source_is_sniffed();
         test_source_policy_cache_and_views();
         test_packed_multi_source_gguf();
@@ -878,6 +1021,7 @@ int main() {
         test_release_named_gguf_directory_selects_the_gguf_source();
         test_package_spec_errors_name_selected_spec();
         test_malformed_embedded_sidecars_are_rejected_by_the_name_reader();
+        test_scoped_gguf_metadata_cache();
         test_weight_adapter_conversion();
         test_deferred_packed_weights();
         test_weight_norm_folded_source_uses_direct_backend_upload();

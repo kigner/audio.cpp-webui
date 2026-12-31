@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "engine/framework/core/backend.h"
+#include "engine/framework/audio/output_processing.h"
 
 #include "frontend.h"
 #include "http.h"
@@ -71,6 +72,7 @@ struct ServerModelConfig {
     std::unordered_map<std::string, VoicePreset> voice_presets;
     std::optional<VoicePreset> default_voice_preset;
     std::optional<std::string> default_voice_preset_id;
+    std::optional<engine::audio::AudioOutputOptions> audio_output;
 };
 
 struct ServerConfig {
@@ -90,8 +92,9 @@ struct ServerConfig {
     // Optional name-based device selection (--device-name / "device_name") resolved
     // into (backend, device) before server startup.
     std::optional<std::string> device_name;
-    int threads = 1;
+    int threads = 4;
     bool lazy_load = false;
+    bool eager_load_thread = false;
     bool log_request_body = false;
     uint64_t max_request_body_bytes = kDefaultMaxRequestBodyBytes;
     // A single model runs one request at a time (serialized on model.mutex). If a
@@ -102,6 +105,18 @@ struct ServerConfig {
     // single inference (music generation can take minutes). 0 disables the guard and
     // restores unbounded waiting.
     int busy_timeout_ms = 300000;
+    // Stop an offline run once its client has closed the connection. The stopped
+    // session cannot be reused, so the model's next request creates a new one.
+    // Watching the connection takes a thread per offline run. Unset turns it on only
+    // when the UI was asked for, so that its Cancel button works.
+    std::optional<bool> cancel_on_disconnect;
+    bool cancels_on_disconnect() const {
+        return cancel_on_disconnect.value_or(ui_enabled && ui_requested);
+    }
+    // How long a streamed response waits for a client that accepts no data. The model is
+    // held meanwhile. 0 waits until the client reads or disconnects. The live routes use
+    // live_ingest.send_timeout_ms instead.
+    int stream_send_timeout_ms = 0;
     // Upper bound on how many models may be resident in memory at once. Loading a
     // model past the limit first unloads the least recently used idle model (its
     // next request reloads it), so a multi-model config can run on a device that
@@ -138,6 +153,7 @@ struct ServerConfig {
     // model preset resolves to <voice_dir>/<name>.wav as the cloning reference.
     std::optional<std::filesystem::path> voice_dir;
     std::vector<ServerModelConfig> models;
+    engine::audio::AudioOutputOptions audio_output;
 };
 
 engine::core::BackendType parse_server_backend(const std::string & value);

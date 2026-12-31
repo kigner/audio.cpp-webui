@@ -27,6 +27,18 @@ struct OobleckAudioVaeConfig {
     bool final_tanh = false;
     std::string encoder_prefix = "encoder";
     std::string decoder_prefix = "decoder";
+    // Additional residual units use repeated dilation cycles of 1, 3, 9.
+    int64_t decoder_pre_units = 0;
+    int64_t decoder_extra_units = 0;
+    // Per stride, in the same order as strides; empty preserves zero padding.
+    std::vector<int64_t> decoder_output_padding;
+    int decoder_input_kernel = 7;
+    int decoder_input_stride = 1;
+    int decoder_input_padding = 3;
+    // WavVAE adds averaging and duplicating shortcuts around each rate change
+    // and replaces the final encoder activation with a projection shortcut.
+    bool resampling_shortcuts = false;
+    float decoder_input_scale = 1.0F;
 };
 
 struct OobleckAudioVaeRuntimeOptions {
@@ -35,6 +47,8 @@ struct OobleckAudioVaeRuntimeOptions {
     assets::TensorStorageType weight_storage_type = assets::TensorStorageType::Native;
     // Release the opposite phase's buffers, retaining its graph for reuse.
     bool release_inactive_buffers = false;
+    size_t graph_nodes = 524288;
+    bool preload_weights = false;
 };
 
 class OobleckAudioVaeRuntime {

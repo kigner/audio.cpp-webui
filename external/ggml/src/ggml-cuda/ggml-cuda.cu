@@ -4317,12 +4317,16 @@ static bool ggml_cuda_is_elidable(const ggml_cgraph * cgraph, int idx) {
     return (cgraph->nodes[idx]->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_node_has_n_uses(cgraph, idx, 1);
 }
 
+#endif
+#if !defined(GGML_USE_MUSA)
 static bool ggml_cuda_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
     const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
+#endif
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // ROUND(gate) -> SILU -> ROUND, [VIEW up], ROUND(up) -> MUL -> ROUND starting at node i.
 static bool ggml_cuda_can_fuse_swiglu_round_bf16(const ggml_cgraph * cgraph, int i) {
     if (i + 6 >= cgraph->n_nodes) {
@@ -4416,11 +4420,40 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
     if (cuda_ctx->active_graph_fusions) {
+        if ((cuda_ctx->active_graph_fusions & GGML_BACKEND_GRAPH_FUSION_RMS_NORM_VISION_ROPE) &&
+            node->op == GGML_OP_RMS_NORM &&
+            ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE}, {i + 2})) {
+            auto * mul = cgraph->nodes[i + 1];
+            auto * rope = cgraph->nodes[i + 2];
+            if (!ggml_cuda_ranges_overlap(rope, node->src[0]) && !ggml_cuda_ranges_overlap(rope, mul->src[1]) &&
+                !ggml_cuda_ranges_overlap(rope, rope->src[1]) &&
+                ggml_cuda_try_rms_norm_vision_rope(*cuda_ctx, node, mul, rope)) return 2;
+        }
+        if ((cuda_ctx->active_graph_fusions & GGML_BACKEND_GRAPH_FUSION_BIAS_GELU_ERF) &&
+            node->op == GGML_OP_ADD && node->type == GGML_TYPE_F32 &&
+            ggml_can_fuse_subgraph(cgraph, i, {GGML_OP_ADD, GGML_OP_UNARY}, {i + 1})) {
+            auto * dst = cgraph->nodes[i + 1];
+            const auto * x = node->src[0];
+            const auto * bias = node->src[1];
+            if (dst->src[0] == node && ggml_get_unary_op(dst) == GGML_UNARY_OP_GELU_ERF &&
+                x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(bias) && ggml_is_contiguous(dst) &&
+                ggml_are_same_shape(x, dst) && bias->ne[0] == x->ne[0] && ggml_nelements(bias) == x->ne[0] &&
+                dst->ne[0] <= INT_MAX && ggml_nrows(dst) <= INT_MAX &&
+                !ggml_cuda_ranges_overlap(bias, dst) && (x->data == dst->data || !ggml_cuda_ranges_overlap(x, dst))) {
+                ggml_cuda_op_bias_gelu_erf(*cuda_ctx, node, dst);
+                return 1;
+            }
+        }
+#ifndef GGML_USE_HIP
         const int skipped = ggml_cuda_fuse_pointwise(cuda_ctx, cgraph, i);
         if (skipped) return skipped;
+#endif
     }
+#endif
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Linear modules bridge their bias addition and activation with a reshape.
     // Fuse the elementwise work without materializing that large intermediate.
     if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes) {
@@ -5147,7 +5180,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
     cuda_ctx->active_graph_fusions = 0;
     if (!cuda_ctx->graph_fusions.empty()) {
         const auto policy = cuda_ctx->graph_fusions.find(cgraph);
@@ -5520,6 +5553,11 @@ void ggml_backend_cuda_trim_pools(ggml_backend_t backend) {
         return;
     }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    // Device-wide sync and pool frees are illegal while any stream on the device is
+    // capturing a graph and would invalidate another thread's capture. Wait for in-flight
+    // captures to finish and hold the lock so no new capture begins until trimming is done.
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
     CUDA_CHECK(cudaDeviceSynchronize());
     for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
         for (int stream = 0; stream < GGML_CUDA_MAX_STREAMS; ++stream) {
@@ -5974,6 +6012,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
+                    case GGML_TYPE_Q2_K:
+                    case GGML_TYPE_Q3_K:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_IQ2_XXS:
+                    case GGML_TYPE_IQ2_XS:
+                    case GGML_TYPE_IQ2_S:
+                    case GGML_TYPE_IQ3_XXS:
+                    case GGML_TYPE_IQ3_S:
+                    case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_Q8_0:
                         return true;
                     default:
@@ -6202,7 +6252,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]);
         case GGML_OP_COL2IM_1D:
-            return ggml_is_contiguous(op->src[0]) &&
+            return ggml_get_op_params_i32(op, 3) == GGML_COL2IM_1D_LAYOUT_CHANNELS_FIRST &&
+                   ggml_is_contiguous(op->src[0]) &&
                    (op->src[0]->type == GGML_TYPE_F32 ||
                     op->src[0]->type == GGML_TYPE_F16 ||
                     op->src[0]->type == GGML_TYPE_BF16);
@@ -6431,11 +6482,20 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 static uint32_t ggml_backend_cuda_set_graph_fusions(ggml_backend_t backend, ggml_cgraph * graph, uint32_t mask) {
     auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+#ifdef GGML_USE_HIP
+    mask &= GGML_BACKEND_GRAPH_FUSION_BIAS_GELU_ERF | GGML_BACKEND_GRAPH_FUSION_RMS_NORM_VISION_ROPE;
+    // The fused RoPE reduction assigns one 32-lane wave to each head.
+    if (ggml_cuda_info().devices[ctx->device].warp_size != 32) {
+        mask &= ~GGML_BACKEND_GRAPH_FUSION_RMS_NORM_VISION_ROPE;
+    }
+#else
     mask &= GGML_BACKEND_GRAPH_FUSION_NORM_AFFINE | GGML_BACKEND_GRAPH_FUSION_BIAS_ACTIVATION |
-        GGML_BACKEND_GRAPH_FUSION_GATED_RESIDUAL;
+        GGML_BACKEND_GRAPH_FUSION_GATED_RESIDUAL | GGML_BACKEND_GRAPH_FUSION_RMS_NORM_VISION_ROPE |
+        GGML_BACKEND_GRAPH_FUSION_BIAS_GELU_ERF;
+#endif
     const auto previous = ctx->graph_fusions.find(graph);
     if ((previous == ctx->graph_fusions.end() ? 0u : previous->second) == mask) return mask;
     ggml_backend_cuda_clear_graph(backend, graph);
@@ -6448,7 +6508,7 @@ static uint32_t ggml_backend_cuda_set_graph_fusions(ggml_backend_t backend, ggml
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
     if (strcmp(name, "ggml_backend_set_graph_fusions") == 0)
         return reinterpret_cast<void *>(ggml_backend_cuda_set_graph_fusions);
 #endif

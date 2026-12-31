@@ -1,0 +1,260 @@
+{
+  "family": "cohere_asr2",
+  "schema_version": 1,
+  "display_name": "Cohere Transcribe 2.0",
+  "description": "Cohere Transcribe 2.0 and Nano multilingual speech recognition.",
+  "category": "asr",
+  "status": "supported",
+  "tasks": [
+    "asr",
+    "align"
+  ],
+  "modes": [
+    "offline",
+    "streaming"
+  ],
+  "languages": [
+    "en",
+    "fr",
+    "de",
+    "es",
+    "it",
+    "pt",
+    "nl",
+    "pl",
+    "el",
+    "ar",
+    "ja",
+    "zh",
+    "vi",
+    "ko"
+  ],
+  "capabilities": {
+    "asr": [
+      "word_timestamps",
+      "partial_results"
+    ],
+    "align": [
+      "word_timestamps"
+    ]
+  },
+  "dependencies": [],
+  "options": {
+    "request": [
+      {
+        "name": "language",
+        "type": "string",
+        "description": "Spoken language; omit for automatic detection.",
+        "required": false,
+        "default": "auto"
+      },
+      {
+        "name": "transcript_mode",
+        "type": "enum",
+        "values": [
+          "verbatim",
+          "clean"
+        ],
+        "default": "verbatim",
+        "required": false,
+        "description": "Keep spoken fillers and repetitions, or produce a clean transcript."
+      },
+      {
+        "name": "max_tokens",
+        "type": "int",
+        "description": "Maximum generated tokens per audio chunk.",
+        "required": false,
+        "min": 1,
+        "max": 4090,
+        "default": 512
+      },
+      {
+        "name": "audio_chunk_mode",
+        "type": "enum",
+        "description": "Long-form audio chunking mode.",
+        "values": [
+          "auto",
+          "quiet_energy",
+          "vad",
+          "fixed",
+          "none"
+        ],
+        "required": false,
+        "default": "auto"
+      },
+      {
+        "name": "audio_chunk_duration_sec",
+        "type": "float",
+        "description": "Maximum duration of each audio chunk in seconds.",
+        "required": false,
+        "min": 0.04,
+        "max": 35,
+        "default": 35
+      },
+      {
+        "name": "return_timestamps",
+        "type": "bool",
+        "description": "Return word timestamps refined to 10 ms by the checkpoint boundary head.",
+        "required": false,
+        "default": false
+      },
+      {
+        "name": "num_beams",
+        "type": "int",
+        "default": 1,
+        "required": false,
+        "min": 1,
+        "description": "Beam count; 1 preserves greedy decoding."
+      },
+      {
+        "name": "length_penalty",
+        "type": "float",
+        "default": 1,
+        "required": false,
+        "description": "Normalize beam scores by generated length raised to this power."
+      },
+      {
+        "name": "hotwords",
+        "type": "string",
+        "description": "Optional hotword biasing: comma-separated terms or a JSON list of strings; up to 512 terms. Decoder biasing only; terms are not inserted into the prompt context.",
+        "required": false
+      },
+      {
+        "name": "hotwords_score",
+        "type": "float",
+        "description": "Hotword start bonus in log-probability units; continuation tokens receive twice this bonus. First tokens with fewer than two letters or digits receive no start bonus.",
+        "required": false,
+        "min": 0,
+        "max": 10,
+        "default": 3
+      },
+      {
+        "name": "streaming_partial_interval_sec",
+        "type": "float",
+        "description": "Opt-in provisional transcript snapshots from received audio at this interval. Retains the existing chunk context and committed text; zero disables snapshots, otherwise 0.02 to 5 seconds.",
+        "required": false,
+        "min": 0,
+        "max": 5,
+        "default": 0
+      }
+    ],
+    "session": [
+      {
+        "name": "vad_model_path",
+        "type": "path",
+        "default": "assets/framework/models/silero_vad",
+        "required": false,
+        "description": "VAD model path for audio_chunk_mode=vad; defaults to the bundled Silero VAD. Loaded only when VAD chunking is requested."
+      }
+    ],
+    "load": []
+  },
+  "runtime": {
+    "tags": [
+      "gguf",
+      "cpu",
+      "cuda",
+      "vulkan"
+    ]
+  },
+  "ui": {
+    "tags": [
+      "ASR",
+      "GGUF"
+    ],
+    "docs": [
+      "docs/models/cohere_asr2.md"
+    ],
+    "recommended_package": "cohere_transcribe_2_nano_q8_0"
+  },
+  "package_defaults": {
+    "download": {
+      "kind": "huggingface_snapshot",
+      "repo": "audio-cpp/audio.cpp-gguf",
+      "revision": "main",
+      "gated": false
+    }
+  },
+  "packages": [
+    {
+      "id": "cohere_transcribe_2_nano_q8_0",
+      "display_name": "Nano GGUF Q8_0",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "Cohere-Transcribe-2-GGUF",
+      "files": [
+        "Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-nano-q8_0.gguf"
+      ],
+      "strip_prefix": "Cohere-Transcribe-2-GGUF",
+      "default": true
+    },
+    {
+      "id": "cohere_transcribe_2_nano_bf16",
+      "display_name": "Nano GGUF BF16",
+      "format": "gguf",
+      "precision": "bf16",
+      "target_directory": "Cohere-Transcribe-2-GGUF",
+      "files": [
+        "Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-nano-bf16.gguf"
+      ],
+      "strip_prefix": "Cohere-Transcribe-2-GGUF"
+    },
+    {
+      "id": "cohere_transcribe_2_q8_0",
+      "display_name": "2B GGUF Q8_0",
+      "format": "gguf",
+      "precision": "q8_0",
+      "target_directory": "Cohere-Transcribe-2-GGUF",
+      "files": [
+        "Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-q8_0.gguf"
+      ],
+      "strip_prefix": "Cohere-Transcribe-2-GGUF"
+    },
+    {
+      "id": "cohere_transcribe_2_bf16",
+      "display_name": "2B GGUF BF16",
+      "format": "gguf",
+      "precision": "bf16",
+      "target_directory": "Cohere-Transcribe-2-GGUF",
+      "files": [
+        "Cohere-Transcribe-2-GGUF/cohere-transcribe-2.0-bf16.gguf"
+      ],
+      "strip_prefix": "Cohere-Transcribe-2-GGUF"
+    }
+  ],
+  "sources": [
+    {
+      "format": "safetensors",
+      "roots": {
+        "model": "."
+      },
+      "files": {
+        "config": "model:config.json",
+        "tokenizer": "model:tokenizer.json",
+        "alignment_tokenizer": "model:alignment_tokenizer.json",
+        "normalizer": "model:normalizer.bin",
+        "processor_config": "model:processor_config.json"
+      },
+      "tensors": {
+        "weights": "model:model.safetensors"
+      }
+    },
+    {
+      "format": "gguf",
+      "roots": {
+        "model": ".",
+        "weights": "$gguf"
+      },
+      "files": {
+        "config": "model:config.json",
+        "tokenizer": "model:tokenizer.json",
+        "alignment_tokenizer": "model:alignment_tokenizer.json",
+        "normalizer": "model:normalizer.bin",
+        "processor_config": "model:processor_config.json"
+      },
+      "tensors": {
+        "weights": "weights:"
+      }
+    }
+  ]
+}

@@ -23,6 +23,7 @@ namespace {
 struct LoggerState {
     bool config_enabled = false;
     std::optional<std::string> file_path;
+    bool use_stderr = false;
     std::unique_ptr<std::ofstream> file_stream;
     LogCallback callback = nullptr;
     void * user_data = nullptr;
@@ -45,7 +46,7 @@ std::atomic_bool & logger_enabled_flag() {
 
 std::ostream & logger_output_locked(LoggerState & state) {
     if (!state.file_path.has_value() || state.file_path->empty()) {
-        return std::cout;
+        return state.use_stderr ? std::cerr : std::cout;
     }
     if (!state.file_stream || !state.file_stream->is_open()) {
         state.file_stream = std::make_unique<std::ofstream>(*state.file_path, std::ios::app);
@@ -103,6 +104,7 @@ void configure_logging(const LoggingConfig & config) {
     auto & state = logger_state();
     logger_enabled_flag().store(false, std::memory_order_release);
     state.config_enabled = config.enabled;
+    state.use_stderr = config.use_stderr;
     if (state.file_path != config.file_path) {
         state.file_stream.reset();
     }
@@ -119,6 +121,7 @@ void reset_logging() {
     auto & state = logger_state();
     state.config_enabled = false;
     state.file_path.reset();
+    state.use_stderr = false;
     state.file_stream.reset();
     state.callback = nullptr;
     state.user_data = nullptr;
@@ -403,6 +406,28 @@ void timing_log_scalar(const std::string & name, bool value) {
         return;
     }
     timing_log_scalar(name, std::string_view(value ? "1" : "0"));
+}
+
+void log_asr_chunk_progress(
+    std::string_view family,
+    size_t chunk_index,
+    size_t chunk_count,
+    int64_t source_start,
+    int64_t source_end,
+    int64_t source_samples,
+    int source_sample_rate) {
+    if (!log_enabled()) {
+        return;
+    }
+    std::ostringstream out;
+    out << family << ".words_chunk"
+        << " index=" << chunk_index
+        << " count=" << chunk_count
+        << " source_start=" << source_start
+        << " source_end=" << source_end
+        << " source_samples=" << source_samples
+        << " source_sample_rate=" << source_sample_rate;
+    log_message(LogLevel::Info, family, out.str());
 }
 
 }  // namespace engine::debug

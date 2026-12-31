@@ -77,7 +77,7 @@ MmsTextNormalization parse_text_normalization(const std::string & value) {
     if (value == "pre_romanized") {
         return MmsTextNormalization::PreRomanized;
     }
-    throw std::runtime_error("MMS forced aligner text_normalization must be latin or pre_romanized, got '" + value + "'");
+    throw runtime::InvalidRequestError("MMS forced aligner text_normalization must be latin or pre_romanized, got '" + value + "'");
 }
 
 MmsStarFrequency parse_star_frequency(const std::string & value) {
@@ -87,7 +87,7 @@ MmsStarFrequency parse_star_frequency(const std::string & value) {
     if (value == "edges") {
         return MmsStarFrequency::Edges;
     }
-    throw std::runtime_error("MMS forced aligner star_frequency must be segment or edges, got '" + value + "'");
+    throw runtime::InvalidRequestError("MMS forced aligner star_frequency must be segment or edges, got '" + value + "'");
 }
 
 float parse_merge_threshold_sec(const std::unordered_map<std::string, std::string> & options) {
@@ -96,7 +96,7 @@ float parse_merge_threshold_sec(const std::unordered_map<std::string, std::strin
         return 0.0F;
     }
     if (*value < 0.0F) {
-        throw std::runtime_error("MMS forced aligner merge_threshold_sec must be non-negative");
+        throw runtime::InvalidRequestError("MMS forced aligner merge_threshold_sec must be non-negative");
     }
     return *value;
 }
@@ -109,14 +109,6 @@ int64_t source_audio_samples(const runtime::TaskRequest & request) {
 int64_t rescale_sample(int64_t sample_16k, int64_t source_rate) {
     return static_cast<int64_t>(std::llround(
         static_cast<double>(sample_16k) * static_cast<double>(source_rate) / kSampleRate16k));
-}
-
-// nl/nld and en/eng are alias pairs; any other code stands for itself, so
-// pre-romanized mode accepts arbitrary codes as literals.
-bool same_language(const std::string & a, const std::string & b) {
-    return (a == b) ||
-           ((a == "nl" || a == "nld") && (b == "nl" || b == "nld")) ||
-           ((a == "en" || a == "eng") && (b == "en" || b == "eng"));
 }
 
 }  // namespace
@@ -199,8 +191,8 @@ runtime::TaskResult MmsForcedAlignerSession::run(const runtime::TaskRequest & re
 
     const std::string & language = request.text_input->language;
     if (const auto it = request.options.find("language"); it != request.options.end() && !it->second.empty()) {
-        if (!same_language(it->second, language)) {
-            throw std::runtime_error(
+        if (!kLanguages.equivalent(it->second, language)) {
+            throw runtime::InvalidRequestError(
                 "MMS forced aligner request language '" + language + "' conflicts with option language '" +
                 it->second + "'");
         }

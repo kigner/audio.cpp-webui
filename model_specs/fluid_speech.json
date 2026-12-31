@@ -91,9 +91,10 @@
       {
         "name": "audio_chunk_duration_sec",
         "type": "float",
-        "description": "VAD maximum chunk duration; omitted inherits the session duration. Fixed/long_form windows use the session setting, not this request override.",
+        "description": "VAD maximum chunk duration in seconds; default 30. Fixed/long_form windows use the session setting, not this request override.",
         "required": false,
-        "min": 0.001
+        "min": 0.001,
+        "default": 30
       }
     ],
     "session": [
@@ -197,6 +198,17 @@
         ],
         "required": false,
         "default": "full_context"
+      },
+      {
+        "name": "long_form_strategy",
+        "type": "enum",
+        "description": "Offline long-form decoding strategy. stateful retains the existing incremental center-frame decoder; stateless decodes complete context windows independently and selects words by timestamp midpoint. Does not change full-context, streaming or VAD execution.",
+        "values": [
+          "stateful",
+          "stateless"
+        ],
+        "required": false,
+        "default": "stateful"
       },
       {
         "name": "audio_chunk_threshold_sec",

@@ -31,6 +31,9 @@ for (let i = 0; i < 6400; ++i) {
   wav.writeInt16LE(Math.round(1000 * Math.sin(i * .08)), 44 + i * 4);
   wav.writeInt16LE(Math.round(1000 * Math.cos(i * .09)), 46 + i * 4);
 }
+const offlineWav = Buffer.from(wav);
+offlineWav.writeUInt32LE(48000, 24);
+offlineWav.writeUInt32LE(48000 * 4, 28);
 const audio = wav.toString('base64');
 const registered = new Map();
 const requests = [];
@@ -39,6 +42,7 @@ let finishStream;
 let emitStream;
 let releaseSpeech;
 let holdSpeech = false;
+const speechFixtures = [];
 let streamClosed = 0;
 let streamBehavior = 'audio';
 const server = createServer(async (req, res) => {
@@ -61,7 +65,7 @@ const server = createServer(async (req, res) => {
       requests.push({ path: url.pathname, body: data });
       res.writeHead(200, { 'Content-Type': 'audio/wav' });
       if (holdSpeech) await new Promise(resolve => { releaseSpeech = resolve; });
-      res.end(wav); return;
+      res.end(speechFixtures.shift() || offlineWav); return;
     } else if (url.pathname === '/v1/tasks/stream') {
       requests.push({ path: url.pathname, body: data });
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
@@ -92,16 +96,24 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const browser = await chromium.launch({ channel: process.env.UI_BROWSER_CHANNEL || 'chrome', headless: true });
 try {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
+  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } });
   await context.addInitScript(() => {
     window.playbackProbe = { contexts: 0, starts: [], stops: 0 };
     const NativeAudioContext = window.AudioContext;
     window.AudioContext = class extends NativeAudioContext {
-      constructor(options) { super(options); ++window.playbackProbe.contexts; }
+      constructor(options) { super({ sampleRate: 48000, ...options }); ++window.playbackProbe.contexts; }
       createBufferSource() {
         const source = super.createBufferSource();
         const start = source.start.bind(source), stop = source.stop.bind(source);
-        source.start = (...args) => { window.playbackProbe.starts.push({ channels: source.buffer.numberOfChannels, time: args[0] }); return start(...args); };
+        source.start = (...args) => {
+          window.playbackProbe.starts.push({
+            channels: source.buffer.numberOfChannels, time: args[0], rate: this.sampleRate,
+            frames: source.buffer.length, last: source.buffer.getChannelData(1).at(-1),
+            samples: Array.from({ length: source.buffer.numberOfChannels },
+              (_, channel) => Array.from(source.buffer.getChannelData(channel)))
+          });
+          return start(...args);
+        };
         source.stop = (...args) => { ++window.playbackProbe.stops; return stop(...args); };
         return source;
       }
@@ -167,6 +179,11 @@ try {
   assert.equal(await starts(), 1, 'streaming alone must not autoplay');
   await page.getByRole('button', { name: 'Play live', exact: true }).click();
   await page.waitForFunction(() => window.playbackProbe.starts.length === 2);
+  const live = await page.evaluate(() => window.playbackProbe.starts[1]);
+  assert.equal(live.channels, 2);
+  assert.equal(live.rate, 16000, 'resample the continuous output, not each WAV');
+  assert.equal(live.frames, 6400);
+  assert.equal(live.last, wav.readInt16LE(wav.length - 2) / 32768);
   assert.equal(loads.at(-1).mode, 'streaming');
   assert.equal(requests.at(-1).path, '/v1/tasks/stream');
   assert.equal(requests.at(-1).body.request.text, original.input);
@@ -210,7 +227,82 @@ try {
   assert.equal(await starts(), 5);
   console.log('PASS disabling streaming restores original request, mode, and manual playback');
 
+  await page.getByText('Auto play', { exact: true }).click();
+  await page.locator('button.run').click(); await complete();
+  const offline = await page.evaluate(() => window.playbackProbe.starts.at(-1));
+  assert.equal(await starts(), 6);
+  const firstOffline = await page.evaluate(() => window.playbackProbe.starts[0]);
+  assert.equal(offline.rate, 48000);
+  assert.equal(offline.frames, 6400);
+  assert.deepEqual(offline.samples, firstOffline.samples);
+  await page.getByText('Auto play', { exact: true }).click();
+  console.log('PASS offline playback retains device rate and samples after lower-rate streaming');
+
+  // The split speech output must retain the server's PCM, even on a 48 kHz device.
+  const shorter = Buffer.concat([wav.subarray(0, 44), wav.subarray(44 + 3200 * 4)]);
+  shorter.writeUInt32LE(shorter.length - 8, 4);
+  shorter.writeUInt32LE(shorter.length - 44, 40);
+  const split = page.locator('.long-text-row input[type=checkbox]');
+  const splitToggle = page.locator('.long-text-row label.toggle');
+  if (!await split.isChecked()) await splitToggle.click();
+  await page.locator('#chunk-budget').fill('40');
+  await page.locator('#text').fill('The first sentence is long enough. The second sentence is long enough.');
+  speechFixtures.push(wav, shorter);
+  const requestCount = requests.length;
+  await page.locator('button.run').click(); await complete();
+  assert.equal(requests.length - requestCount, 2);
+  const save = page.locator('.audio-list a[download$="-merged.wav"]');
+  const downloadPromise = page.waitForEvent('download');
+  await save.click();
+  const downloaded = await readFile(await (await downloadPromise).path());
+  const expected = Buffer.concat([wav, shorter.subarray(44)]);
+  expected.writeUInt32LE(expected.length - 8, 4);
+  expected.writeUInt32LE(expected.length - 44, 40);
+  assert.deepEqual(downloaded, expected);
+  const player = page.locator('.audio-list audio');
+  assert.equal(await player.evaluate(async audio => {
+    await audio.play();
+    audio.pause();
+    return audio.duration;
+  }), 0.6);
+  console.log('PASS split speech preserves stereo PCM, sample rate, playback and WAV download');
+
+  const mono = Buffer.from(wav);
+  mono.writeUInt16LE(1, 22);
+  mono.writeUInt32LE(32000, 28);
+  mono.writeUInt16LE(2, 32);
+  for (const mismatch of [offlineWav, mono]) {
+    speechFixtures.push(wav, mismatch);
+    await page.locator('button.run').click();
+    await page.waitForFunction(() => document.querySelector('.runbar .status')?.textContent.includes(
+      'Generated chunks use different audio formats and cannot be joined.'));
+    assert.equal(speechFixtures.length, 0);
+  }
+  console.log('PASS split speech rejects mismatched sample rates and channels');
+
+  const empty = Buffer.from(wav.subarray(0, 44));
+  empty.writeUInt32LE(empty.length - 8, 4);
+  empty.writeUInt32LE(0, 40);
+  speechFixtures.push(wav, empty);
+  await page.locator('button.run').click();
+  await page.waitForFunction(() => {
+    const status = document.querySelector('.runbar .status');
+    return !status?.classList.contains('busy') && (status?.textContent.includes('Complete in') ||
+      status?.textContent.includes('Generated chunks contain no audio samples'));
+  });
+  assert.match(await page.locator('.runbar .status').innerText(), /Generated chunks contain no audio samples/);
+  assert.equal(speechFixtures.length, 0);
+  console.log('PASS split speech rejects zero-frame PCM16 chunks');
+  await splitToggle.click();
+  assert.equal(await split.isChecked(), false);
+
+  await choose('voxmel-tts-clone');
+  await page.locator('#reference').fill('The train arrived on time.');
   await choose('voxmel-tts');
+  assert.equal(await page.locator('#reference').count(), 0);
+  await page.locator('button.run').click(); await complete();
+  assert.equal(requests.at(-1).body.model, 'voxmel-tts');
+  assert.equal('reference_text' in requests.at(-1).body, false);
   assert.equal(await page.getByRole('checkbox', { name: 'Streaming mode', exact: true }).count(), 0);
   assert.equal(await page.getByRole('checkbox', { name: 'Auto play', exact: true }).count(), 1);
   console.log('PASS non-streaming model offers autoplay without streaming');
@@ -226,7 +318,7 @@ try {
   emitStream();
   await page.waitForFunction(() => document.querySelector('[aria-label="Streaming text"]')?.textContent === 'Hello again');
   finishStream(); await complete();
-  assert.equal(await starts(), 5);
+  assert.equal(await starts(), 6);
   console.log('PASS text-only streaming handles deltas and snapshots without audio playback');
   assert.deepEqual(errors, []);
   console.log('PASS no browser runtime errors');

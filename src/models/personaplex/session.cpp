@@ -6,6 +6,7 @@
 #include "engine/framework/sampling/hf_sampler.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/tokenizers/sentencepiece.h"
+#include "engine/framework/text/text_normalization.h"
 #include "engine/models/personaplex/request.h"
 
 #include <algorithm>
@@ -65,7 +66,6 @@ engine::codecs::MimiCodecConfig mimi_codec_config(const PersonaPlexMimiConfig & 
     out.codebooks = config.codebooks;
     out.total_codebooks = config.total_codebooks;
     out.codebook_size = config.codebook_size;
-    out.encoder_upsample_stride = config.encoder_upsample_stride;
     return out;
 }
 
@@ -178,6 +178,7 @@ public:
         constexpr int64_t max_delay = 1;
         if (offset_ > max_delay) {
             output.emplace();
+            output_text_ = cache_[flat_index(0, offset_ - max_delay + kDelays[0])];
             for (int64_t q = 0; q < kMimiFrameCodebooks; ++q) {
                 const int64_t stream = 1 + q;
                 const int64_t source_position =
@@ -188,6 +189,8 @@ public:
         ++offset_;
         return output;
     }
+
+    int32_t output_text() const noexcept { return output_text_; }
 
     int64_t offset() const noexcept {
         return offset_;
@@ -208,6 +211,7 @@ private:
         provided_[index] = 1;
     }
 
+    int32_t output_text_ = kZeroTextToken;
     std::vector<int32_t> cache_;
     std::vector<uint8_t> provided_;
     int64_t offset_ = 0;
@@ -300,6 +304,7 @@ std::optional<std::array<int32_t, kMimiFrameCodebooks>> run_prepared_token_step(
 struct PersonaPlexSession::InferenceState {
     PersonaPlexGenerationOptions generation;
     PersonaPlexDelayState delay_state;
+    std::string pending_text;
     double user_encode_ms = 0.0;
     double ar_generate_ms = 0.0;
     double mimi_decode_ms = 0.0;
@@ -382,18 +387,24 @@ PersonaPlexSession::PersonaPlexSession(
                 const auto start = Clock::now();
                 const auto output = run_user_frame(*state, input);
                 state->ar_generate_ms += debug::elapsed_ms(start);
-                if (output) std::copy(output->begin(), output->end(), codes);
+                if (output) {
+                    std::copy(output->begin(), output->end(), codes);
+                    const auto token = state->delay_state.output_text();
+                    if (token != 0 && token != kZeroTextToken)
+                        state->pending_text += text::replace_all(assets_->tokenizer_pieces.at(token).text, "▁", " ");
+                }
                 return output.has_value();
             };
+            source.take_text = [state] { return std::exchange(state->pending_text, {}); };
             source.decode = [this, state](const std::vector<int32_t> & codes, int64_t frames) {
                 const auto start = Clock::now();
-                auto audio = mimi_decoder_->decode(codes, frames);
+                auto audio = mimi_decoder_->decode_codes(codes, frames, false);
                 state->mimi_decode_ms += debug::elapsed_ms(start);
                 return audio;
             };
             source.decode_stream = [this, state](const std::vector<int32_t> & codes, int64_t frames) {
                 const auto start = Clock::now();
-                auto audio = mimi_decoder_->decode_streaming(codes, frames);
+                auto audio = mimi_decoder_->decode_codes(codes, frames, true);
                 state->mimi_decode_ms += debug::elapsed_ms(start);
                 return audio;
             };
@@ -469,21 +480,11 @@ void PersonaPlexSession::ensure_runtime_graphs() {
     }
     if (mimi_encoder_ == nullptr) {
         mimi_encoder_ = std::make_unique<engine::codecs::MimiEncoderRuntime>(
-            mimi_codec_->weights(),
-            mimi_codec_->config(),
-            execution_context().backend(),
-            execution_context().backend_type(),
-            execution_context().config().threads,
-            graph_arena_bytes_);
+            execution_context(), mimi_codec_->weights(), mimi_codec_->config(), graph_arena_bytes_);
     }
     if (mimi_decoder_ == nullptr) {
         mimi_decoder_ = std::make_unique<engine::codecs::MimiDecoderRuntime>(
-            mimi_codec_->weights(),
-            mimi_codec_->config(),
-            execution_context().backend(),
-            execution_context().backend_type(),
-            execution_context().config().threads,
-            graph_arena_bytes_);
+            execution_context(), mimi_codec_->weights(), mimi_codec_->config(), graph_arena_bytes_);
     }
 }
 

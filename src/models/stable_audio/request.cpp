@@ -1,4 +1,5 @@
 #include "engine/models/stable_audio/request.h"
+#include "engine/framework/io/text.h"
 
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
@@ -10,23 +11,17 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace engine::models::stable_audio {
 namespace {
-
-std::string trim(std::string value) {
-    auto is_space = [](unsigned char ch) { return std::isspace(ch) != 0; };
-    value.erase(value.begin(), std::find_if(value.begin(), value.end(), [&](char ch) { return !is_space(static_cast<unsigned char>(ch)); }));
-    value.erase(std::find_if(value.rbegin(), value.rend(), [&](char ch) { return !is_space(static_cast<unsigned char>(ch)); }).base(), value.end());
-    return value;
-}
 
 std::vector<std::string> split_pipe(const std::string & value) {
     std::vector<std::string> out;
     std::stringstream stream(value);
     std::string item;
     while (std::getline(stream, item, '|')) {
-        out.push_back(trim(item));
+        out.push_back(io::trim_ascii_whitespace(item));
     }
     return out;
 }
@@ -36,7 +31,7 @@ std::vector<float> split_float_list(const std::string & value, const char * opti
     std::stringstream stream(value);
     std::string item;
     while (std::getline(stream, item, ',')) {
-        item = trim(item);
+        item = io::trim_ascii_whitespace(std::move(item));
         if (item.empty()) {
             throw std::runtime_error(std::string(option_name) + " contains an empty value");
         }
@@ -67,7 +62,7 @@ std::vector<float> durations_from_request(const std::unordered_map<std::string, 
         durations.resize(static_cast<size_t>(batch_size), durations.front());
     }
     if (durations.size() != static_cast<size_t>(batch_size)) {
-        throw std::runtime_error("Stable Audio duration count must be one or match batch_size");
+        throw runtime::InvalidRequestError("Stable Audio duration count must be one or match batch_size");
     }
     for (const float duration : durations) {
         require_positive(duration, "duration");
@@ -104,7 +99,7 @@ std::vector<std::string> negative_prompts_from_request(const runtime::TaskReques
         prompts.resize(static_cast<size_t>(batch_size), prompts.front());
     }
     if (prompts.size() != static_cast<size_t>(batch_size)) {
-        throw std::runtime_error("Stable Audio negative_prompt count must be one or match batch_size");
+        throw runtime::InvalidRequestError("Stable Audio negative_prompt count must be one or match batch_size");
     }
     return prompts;
 }
@@ -147,7 +142,7 @@ StableAudioRequest parse_stable_audio_request(const runtime::TaskRequest & reque
     StableAudioRequest out;
     if (const auto value = runtime::parse_int_option(request.options, {"batch_size"})) {
         if (*value <= 0) {
-            throw std::runtime_error("Stable Audio batch_size must be positive");
+            throw runtime::InvalidRequestError("Stable Audio batch_size must be positive");
         }
         out.batch_size = *value;
     }
@@ -156,13 +151,13 @@ StableAudioRequest parse_stable_audio_request(const runtime::TaskRequest & reque
     out.durations_seconds = durations_from_request(options, out.batch_size);
     if (const auto value = runtime::parse_int_option(request.options, {"num_inference_steps"})) {
         if (*value <= 0) {
-            throw std::runtime_error("Stable Audio num_inference_steps must be positive");
+            throw runtime::InvalidRequestError("Stable Audio num_inference_steps must be positive");
         }
         out.num_inference_steps = *value;
     }
     if (const auto value = runtime::find_option(request.options, {"sampler_mode", "sampler"})) {
         if (*value != "pingpong" && *value != "euler") {
-            throw std::runtime_error("Stable Audio sampler_mode must be pingpong or euler");
+            throw runtime::InvalidRequestError("Stable Audio sampler_mode must be pingpong or euler");
         }
         out.sampler = *value;
     }
@@ -186,19 +181,19 @@ StableAudioRequest parse_stable_audio_request(const runtime::TaskRequest & reque
     }
     if (const auto value = runtime::parse_finite_float_option(options, {"duration_padding_sec"})) {
         if (*value < 0.0F) {
-            throw std::runtime_error("Stable Audio duration_padding_sec must be non-negative");
+            throw runtime::InvalidRequestError("Stable Audio duration_padding_sec must be non-negative");
         }
         out.duration_padding_seconds = *value;
     }
     if (const auto value = runtime::parse_finite_float_option(request.options, {"init_noise_level"})) {
         if (*value < 0.0F || *value > 1.0F) {
-            throw std::runtime_error("Stable Audio init_noise_level must be in [0, 1]");
+            throw runtime::InvalidRequestError("Stable Audio init_noise_level must be in [0, 1]");
         }
         out.init_noise_level = *value;
     }
     const auto audio_input_kind = runtime::find_option(request.options, {"audio_input_kind"});
     if (audio_input_kind.has_value() && *audio_input_kind != "init_audio" && *audio_input_kind != "inpaint_audio") {
-        throw std::runtime_error("Stable Audio audio_input_kind must be init_audio or inpaint_audio");
+        throw runtime::InvalidRequestError("Stable Audio audio_input_kind must be init_audio or inpaint_audio");
     }
     if (request.audio_input.has_value() && (!audio_input_kind.has_value() || *audio_input_kind == "init_audio")) {
         out.init_audio = request.audio_input;

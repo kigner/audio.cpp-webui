@@ -1,8 +1,11 @@
+#include "engine/framework/decoders/word_timestamps.h"
 #include "engine/models/gigaam_asr/model.h"
 
+#include "engine/framework/assets/bundled_assets.h"
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/streaming_resampler.h"
+#include "engine/framework/io/filesystem.h"
 #include "engine/framework/io/text.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/registry.h"
@@ -19,7 +22,22 @@
 namespace engine::models::gigaam_asr {
 namespace {
 
-class GigaAMSession final : public runtime::RuntimeSessionBase,
+// The VAD for audio_chunk_mode=vad and for the streaming endpoint: gigaam_asr.vad_model_path, by default the
+// bundled Silero VAD, looked up in the working directory and then beside the library like the other families' default.
+std::filesystem::path vad_model_path(const runtime::SessionOptions & options) {
+    const std::filesystem::path bundled = std::filesystem::path("assets") / "framework" / "models" / "silero_vad";
+    const auto path = runtime::find_option(options.options, {"gigaam_asr.vad_model_path", "vad_model_path"});
+    if (!path || std::filesystem::path(*path) == bundled) {
+        return engine::assets::resolve_bundled_asset(bundled);
+    }
+    return *path;
+}
+
+bool vad_model_exists(const std::filesystem::path & path) {
+    return io::is_existing_directory(path) || io::is_existing_file(path);
+}
+
+class GigaAMSession : public runtime::RuntimeSessionBase,
                             public runtime::IOfflineVoiceTaskSession,
                             public runtime::StreamingAsrSessionBase {
 public:
@@ -72,6 +90,48 @@ public:
         mark_prepared();
     }
     runtime::TaskResult run(const runtime::TaskRequest & request) override {
+        const auto start = std::chrono::steady_clock::now();
+        auto row = plan(request);
+        const auto extract_chunk = [&](size_t index) {
+            return extract(row, index);
+        };
+        std::future<std::pair<audio::AudioTensor, double>> pending;
+        const bool prefetch = execution_context().backend_type() != core::BackendType::Cpu;
+        double frontend_ms = 0.0;
+        double encoder_ms = 0.0;
+        double inference_ms = 0.0;
+        for (size_t index = 0; index < row.chunks.size(); ++index) {
+            auto prepared = pending.valid() ? pending.get() : extract_chunk(index);
+            // Keep at most one next-chunk frontend result while the GPU runs.
+            if (prefetch && index + 1 < row.chunks.size()) {
+                pending = std::async(std::launch::async, extract_chunk, index + 1);
+            }
+            frontend_ms += prepared.second;
+            const auto & features = prepared.first;
+            const auto decoded = runtime_->transcribe(features, row.timestamps, row.language);
+            encoder_ms += decoded.encoder_ms;
+            inference_ms += decoded.inference_ms;
+            append(row, index, decoded);
+        }
+        debug::timing_log_scalar("gigaam_asr.frontend_ms", frontend_ms);
+        debug::timing_log_scalar("gigaam_asr.encoder_ms", encoder_ms);
+        debug::timing_log_scalar("gigaam_asr.inference_ms", inference_ms);
+        debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(start));
+        return std::move(row.result);
+    }
+
+protected:
+    struct Utterance {
+        std::vector<float> mono;
+        std::vector<runtime::TimeSpan> chunks;
+        std::vector<float> language;
+        bool timestamps;
+        bool vad;
+        double sample_ratio;
+        runtime::TaskResult result;
+    };
+
+    Utterance plan(const runtime::TaskRequest & request) {
         require_prepared("GigaAM run");
         if (mode_ != runtime::RunMode::Offline) {
             throw std::runtime_error("GigaAM run() requires an offline session; stream with process_audio_chunk");
@@ -80,24 +140,42 @@ public:
         if (!request.audio_input) {
             throw std::runtime_error("GigaAM requires audio input");
         }
-        const auto language = assets_->language_embedding(runtime::find_option(request.options, {"language"}).value_or(""));
-        const auto start = std::chrono::steady_clock::now();
+        auto language = assets_->language_embedding(runtime::find_option(request.options, {"language"}).value_or(""));
         const auto & audio_input = *request.audio_input;
         const bool timestamps = runtime::parse_bool_option(
             runtime::find_option(request.options, {"return_timestamps"}).value_or("false"), "return_timestamps");
-        const auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
+        auto mono = audio::convert_interleaved_audio_to_mono_linear_resampled(
             audio_input.samples, audio_input.sample_rate, audio_input.channels, 16000);
         const auto mode = audio::parse_audio_chunk_mode(request.options);
         const float seconds = audio::parse_audio_chunk_seconds_override(request.options).value_or(25.0f);
         if (!std::isfinite(seconds) || seconds < 0.02f || seconds > 25.0f) {
-            throw std::runtime_error("GigaAM audio_chunk_duration_sec must be between 0.02 and 25");
+            throw runtime::InvalidRequestError("GigaAM audio_chunk_duration_sec must be between 0.02 and 25");
         }
         const auto chunk_samples = static_cast<int64_t>(seconds * 16000);
+        // vad (opt-in): chunks at the VAD's speech segments, so music or background noise that GigaAM-v4 would turn into
+        // a short word such as "Да." or "Okay." is not transcribed; speech the VAD misses (very quiet) is lost too.
+        const bool vad = mode == audio::AudioChunkMode::Vad;
         std::vector<runtime::TimeSpan> chunks;
         if (mode == audio::AudioChunkMode::Auto || mode == audio::AudioChunkMode::QuietEnergy) {
             chunks = audio::plan_quiet_energy_audio_chunks(
                 mono, {chunk_samples, std::min<int64_t>(80000, chunk_samples / 2), 1600});
-        } else if (mode == audio::AudioChunkMode::Vad) {
+        } else if (vad && vad_session().family() == "gigaam_vad") {
+            // GigaAM's own VAD: transcribe_longform's segments (pauses up to 0.7 s merged, 0.2 s padding, long speech
+            // cut at its least likely frame, at most audio_chunk_duration_sec), scored on the 16 kHz mono audio.
+            runtime::TaskRequest vad_request;
+            vad_request.audio_input = runtime::AudioBuffer{16000, 1, mono};
+            vad_request.options["segmentation"] = "longform";
+            // The long-form segmentation needs a limit of at least 1 s (it merges pauses up to 0.7 s); shorter
+            // audio_chunk_duration_sec values cut its segments into pieces of that length here.
+            vad_request.options["max_segment_duration_sec"] = std::to_string(std::max(seconds, 1.0f));
+            vad_session().prepare(runtime::build_preparation_request(vad_request));
+            for (const auto & segment : vad_session().run(vad_request).speech_segments) {
+                for (int64_t at = segment.span.start_sample; at < segment.span.end_sample; at += chunk_samples) {
+                    chunks.push_back({at, std::min(at + chunk_samples, segment.span.end_sample)});
+                }
+            }
+            keep_quiet_edges(chunks, static_cast<int64_t>(mono.size()), chunk_samples);
+        } else if (vad) {
             const auto spans = audio::plan_vad_audio_chunks(audio_input, vad_session(),
                                                             {static_cast<int64_t>(seconds * audio_input.sample_rate),
                                                              audio_input.sample_rate / 2, audio_input.sample_rate / 4});
@@ -105,6 +183,7 @@ public:
             for (const auto & span : spans) {
                 chunks.push_back({std::llround(span.start_sample * ratio), std::llround(span.end_sample * ratio)});
             }
+            keep_quiet_edges(chunks, static_cast<int64_t>(mono.size()), chunk_samples);
         } else if (mode == audio::AudioChunkMode::Fixed || mode == audio::AudioChunkMode::None) {
             const int64_t size =
                 mode == audio::AudioChunkMode::None ? static_cast<int64_t>(mono.size()) : chunk_samples;
@@ -114,65 +193,74 @@ public:
         } else {
             throw std::runtime_error("GigaAM supports auto, fixed, quiet_energy, vad, and none audio chunking");
         }
-        // Keep a sub-window tail attached to its preceding chunk rather than discarding audio.
-        if (chunks.size() > 1 && chunks.back().end_sample - chunks.back().start_sample < 320 &&
-            chunks[chunks.size() - 2].end_sample == chunks.back().start_sample) {
-            chunks[chunks.size() - 2].end_sample = chunks.back().end_sample;
-            chunks.pop_back();
-        }
+        audio::attach_short_audio_chunks(chunks, kAnalysisWindowSamples, kMaxChunkSamples);
         runtime::TaskResult result;
         result.text_output = runtime::Transcript{"", ""};
         debug::trace_log_scalar("gigaam_asr.audio_chunk_count", static_cast<int64_t>(chunks.size()));
-        const auto extract_chunk = [&](size_t index) {
-            const auto & span = chunks[index];
-            const std::vector<float> samples(mono.begin() + span.start_sample, mono.begin() + span.end_sample);
-            const auto frontend_start = std::chrono::steady_clock::now();
-            auto features = assets_->frontend->extract(samples, static_cast<size_t>(options().backend.threads));
-            return std::make_pair(std::move(features), debug::elapsed_ms(frontend_start));
-        };
-        std::future<std::pair<audio::AudioTensor, double>> pending;
-        const bool prefetch = execution_context().backend_type() != core::BackendType::Cpu;
-        double frontend_ms = 0.0;
-        double encoder_ms = 0.0;
-        double inference_ms = 0.0;
-        for (size_t index = 0; index < chunks.size(); ++index) {
-            const auto & span = chunks[index];
-            auto prepared = pending.valid() ? pending.get() : extract_chunk(index);
-            // Keep at most one next-chunk frontend result while the GPU runs.
-            if (prefetch && index + 1 < chunks.size()) {
-                pending = std::async(std::launch::async, extract_chunk, index + 1);
-            }
-            frontend_ms += prepared.second;
-            const auto & features = prepared.first;
-            const auto decoded = runtime_->transcribe(features, timestamps, language);
-            encoder_ms += decoded.encoder_ms;
-            inference_ms += decoded.inference_ms;
-            const auto text = assets_->decode(decoded.ids, head_);
-            if (!result.text_output->text.empty() && !text.empty()) {
-                result.text_output->text += ' ';
-            }
-            result.text_output->text += text;
-            const double sample_ratio = static_cast<double>(audio_input.sample_rate) / 16000.0;
-            if (chunks.size() > 1 || mode == audio::AudioChunkMode::Vad) {
-                result.speech_segments.push_back(
-                    {{std::llround(span.start_sample * sample_ratio), std::llround(span.end_sample * sample_ratio)},
-                     0.0f,
-                     text});
-            }
-            if (timestamps) {
-                append_words(decoded.ids, decoded.frames, decoded.ids.size(), static_cast<double>(span.start_sample),
-                    static_cast<double>(span.end_sample - span.start_sample) / decoded.encoder_frames, sample_ratio,
-                    result.word_timestamps);
-            }
-        }
-        debug::timing_log_scalar("gigaam_asr.frontend_ms", frontend_ms);
-        debug::timing_log_scalar("gigaam_asr.encoder_ms", encoder_ms);
-        debug::timing_log_scalar("gigaam_asr.inference_ms", inference_ms);
-        debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(start));
-        return result;
+        return {std::move(mono), std::move(chunks), std::move(language), timestamps, vad,
+                static_cast<double>(audio_input.sample_rate) / 16000.0, std::move(result)};
     }
 
-protected:
+    std::pair<audio::AudioTensor, double> extract(const Utterance & row, size_t index) {
+        const auto & span = row.chunks[index];
+        const std::vector<float> samples(row.mono.begin() + span.start_sample, row.mono.begin() + span.end_sample);
+        const auto frontend_start = std::chrono::steady_clock::now();
+        auto features = assets_->frontend->extract(samples, static_cast<size_t>(options().backend.threads));
+        return {std::move(features), debug::elapsed_ms(frontend_start)};
+    }
+
+    void append(Utterance & row, size_t index, const GigaAMDecodedTokens & decoded) {
+        auto & result = row.result;
+        const auto & span = row.chunks[index];
+        const auto sample_ratio = row.sample_ratio;
+        const auto text = assets_->decode(decoded.ids, head_);
+        if (!result.text_output->text.empty() && !text.empty()) {
+            result.text_output->text += ' ';
+        }
+        result.text_output->text += text;
+        if (row.chunks.size() > 1 || row.vad) {
+            result.speech_segments.push_back(
+                {{std::llround(span.start_sample * sample_ratio), std::llround(span.end_sample * sample_ratio)},
+                 0.0f,
+                 text});
+        }
+        if (row.timestamps) {
+            append_words(decoded.ids, decoded.frames, decoded.ids.size(), static_cast<double>(span.start_sample),
+                static_cast<double>(span.end_sample - span.start_sample) / decoded.encoder_frames, sample_ratio,
+                result.word_timestamps);
+        }
+    }
+
+    std::vector<runtime::TaskResult> run_packed(const std::vector<runtime::TaskRequest> & requests) {
+        if (requests.empty() || requests.size() > 8) {
+            throw std::runtime_error("GigaAM requires 1 to 8 offline requests per batch");
+        }
+        std::vector<Utterance> rows;
+        size_t rounds = 0;
+        for (const auto & request : requests) {
+            rows.push_back(plan(request));
+            rounds = std::max(rounds, rows.back().chunks.size());
+        }
+        for (size_t index = 0; index < rounds; ++index) {
+            std::vector<audio::AudioTensor> features;
+            features.reserve(rows.size());
+            std::vector<GigaAMBatchRow> batch;
+            for (const auto & row : rows) {
+                if (index >= row.chunks.size()) continue;
+                features.push_back(extract(row, index).first);
+                batch.push_back({features.back(), row.timestamps, row.language});
+            }
+            const auto decoded = runtime_->transcribe_batch(batch);
+            size_t i = 0;
+            for (auto & row : rows) {
+                if (index < row.chunks.size()) append(row, index, decoded.at(i++));
+            }
+        }
+        std::vector<runtime::TaskResult> results;
+        for (auto & row : rows) results.push_back(std::move(row.result));
+        return results;
+    }
+
     // Streaming (modeling_gigaam.GigaAMStreaming): audio -> 16 kHz mono -> log-mel frames as soon as a full STFT window
     // is available -> one encoder chunk per 4 * chunk mel frames -> greedy RNN-T with a state kept across chunks.
     // With endpoint_silence_ms and a streaming VAD, a pause of that length ends the segment like GigaAMStreaming.flush()
@@ -186,7 +274,7 @@ protected:
         const auto endpoint = runtime::find_option(request.options, {"endpoint_silence_ms"});
         stream_endpoint_ms_ = endpoint ? std::stoll(*endpoint) : 0;
         if (stream_endpoint_ms_ < 0) {
-            throw std::runtime_error("GigaAM endpoint_silence_ms must not be negative");
+            throw runtime::InvalidRequestError("GigaAM endpoint_silence_ms must not be negative");
         }
         if (stream_endpoint_ms_ > 0) {
             start_stream_vad();
@@ -375,13 +463,15 @@ private:
     }
 
     void start_stream_vad() {
-        const auto path = runtime::find_option(options().options, {"gigaam_asr.vad_model_path", "vad_model_path"});
-        if (!path || path->empty()) {
-            throw std::runtime_error("GigaAM endpoint_silence_ms requires gigaam_asr.vad_model_path (a streaming VAD)");
+        const auto path = vad_model_path(options());
+        if (!vad_model_exists(path)) {
+            throw std::runtime_error("GigaAM endpoint_silence_ms needs a streaming VAD model, and there is none at " +
+                                     path.string() + ": set gigaam_asr.vad_model_path (e.g. to the Silero VAD in "
+                                     "assets/framework/models/silero_vad of the audio.cpp source tree)");
         }
         if (!stream_vad_model_) {
             runtime::ModelLoadRequest load;
-            load.model_path = std::filesystem::path(*path);
+            load.model_path = path;
             stream_vad_model_ = runtime::load_vad_model(load);
         }
         // endpoint_silence_ms is a request option: a stream with another value gets a VAD session with that silence
@@ -454,7 +544,7 @@ private:
         return decoded;
     }
 
-    std::string piece_text(int32_t id) const {
+    const std::string & piece_text(int32_t id) const {
         const auto & pieces = assets_->pieces_for(head_);
         return pieces.empty() ? assets_->characters.at(static_cast<size_t>(id)) : pieces.at(static_cast<size_t>(id)).text;
     }
@@ -481,7 +571,7 @@ private:
             words = stream_committed_words_;
             size_t count = final ? stream_ids_.size() : 0;
             for (size_t i = stream_ids_.size(); !final && i-- > 0;) {
-                const auto piece = piece_text(stream_ids_[i]);
+                const auto & piece = piece_text(stream_ids_[i]);
                 if (piece == " " || piece.compare(0, 3, "\xE2\x96\x81") == 0) {
                     count = piece == " " ? i + 1 : i;
                     break;
@@ -501,48 +591,54 @@ private:
     void append_words(const std::vector<int32_t> & ids, const std::vector<int64_t> & frames, size_t count,
         double start_sample, double frame_samples, double sample_ratio,
         std::vector<runtime::WordTimestamp> & out) const {
-        std::string word;
-        bool has_word_tokens = false;
-        int64_t first_frame = 0, last_frame = 0;
-        const auto commit_word = [&] {
-            auto trimmed = io::trim_ascii_whitespace(word);
-            if (!trimmed.empty()) {
-                out.push_back({{std::llround((start_sample + first_frame * frame_samples) * sample_ratio),
-                                std::llround((start_sample + (last_frame + 1) * frame_samples) * sample_ratio)},
-                               std::move(trimmed),
-                               0.0f});
-            }
-            word.clear();
-            has_word_tokens = false;
+        const auto sample = [&](int64_t frame) {
+            return std::llround((start_sample + frame * frame_samples) * sample_ratio);
         };
-        for (size_t i = 0; i < count; ++i) {
-            auto piece = piece_text(ids[i]);
-            if (piece.compare(0, 3, "\xE2\x96\x81") == 0) {
-                commit_word();
-                piece.erase(0, 3);
-            } else if (piece == " ") {
-                commit_word();
-                continue;
-            }
-            if (!has_word_tokens)
-                first_frame = frames[i];
-            has_word_tokens = true;
-            word += piece;
-            last_frame = frames[i];
-        }
-        commit_word();
+        decoders::append_word_timestamps(out, count,
+            [&](size_t i) { return decoders::WordPiece{piece_text(ids[i])}; },
+            [&](size_t first, size_t last) {
+                return runtime::TimeSpan{sample(frames[first]), sample(frames[last] + 1)};
+            }, decoders::WordBoundary::Spaces, decoders::MarkerTiming::IncludeSentencePiece);
     }
 
     static constexpr size_t kVadWindow = 512;  // 32 ms at 16 kHz, the Silero streaming window
+    // A shorter chunk has no full STFT window (n_fft 320, 20 ms): it is attached to the chunk before it.
+    static constexpr int64_t kAnalysisWindowSamples = 320;
+    // The longest chunk GigaAM is given: modeling_gigaam's transcribe() refuses more than 30 s (LONGFORM_THRESHOLD) and
+    // transcribe_longform cuts at strict_limit_duration = 30 s. audio_chunk_duration_sec stops at 25 s, so attaching a
+    // short tail stays below it; the limit only keeps the attach rule from growing a chunk past what the model takes.
+    static constexpr int64_t kMaxChunkSamples = 30 * 16000;
 
 private:
+    // audio_chunk_mode=vad drops only stretches without speech that are long enough to be cut between two speech
+    // segments: a quiet start or end of the input up to 0.75 s (the Silero chunker's merge gap plus its padding) stays
+    // in its chunk, with either VAD, so a clip that starts or ends with a short silence decodes as without the VAD
+    // (GigaAM's first words and punctuation depend on that leading context).
+    static void keep_quiet_edges(std::vector<runtime::TimeSpan> & chunks, int64_t total, int64_t chunk_samples) {
+        if (chunks.empty()) {
+            return;
+        }
+        const int64_t edge = 16000 / 2 + 16000 / 4;
+        auto & first = chunks.front();
+        if (first.start_sample <= edge && first.end_sample <= chunk_samples) {
+            first.start_sample = 0;
+        }
+        auto & last = chunks.back();
+        if (total - last.end_sample <= edge && total - last.start_sample <= chunk_samples) {
+            last.end_sample = total;
+        }
+    }
+
     runtime::IOfflineVoiceTaskSession & vad_session() {
         if (!vad_session_) {
-            const auto path = runtime::find_option(options().options, {"gigaam_asr.vad_model_path", "vad_model_path"});
-            if (!path || path->empty()) {
-                throw std::runtime_error("GigaAM audio_chunk_mode=vad requires gigaam_asr.vad_model_path");
+            const auto path = vad_model_path(options());
+            if (!vad_model_exists(path)) {
+                throw std::runtime_error("GigaAM audio_chunk_mode=vad needs a VAD model, and there is none at " +
+                                         path.string() + ": set gigaam_asr.vad_model_path");
             }
-            auto model = runtime::make_default_registry().load(std::filesystem::path(*path));
+            runtime::ModelLoadRequest load;
+            load.model_path = path;
+            auto model = runtime::load_vad_model(load);
             auto session = model->create_task_session({runtime::VoiceTaskKind::Vad, runtime::RunMode::Offline},
                                                       {options().backend, {}});
             auto * offline = dynamic_cast<runtime::IOfflineVoiceTaskSession *>(session.get());
@@ -588,6 +684,17 @@ private:
     std::unique_ptr<runtime::IOfflineVoiceTaskSession> vad_session_;
 };
 
+// Do not advertise batching to the server for streaming or Conformer checkpoints.
+class BatchedGigaAMSession final : public GigaAMSession, public runtime::IBatchedOfflineVoiceTaskSession {
+public:
+    using GigaAMSession::GigaAMSession;
+    using runtime::IBatchedOfflineVoiceTaskSession::run_batch;
+
+    std::vector<runtime::TaskResult> run_batch(const std::vector<runtime::TaskRequest> & requests) override {
+        return run_packed(requests);
+    }
+};
+
 }  // namespace
 
 std::shared_ptr<runtime::IVoiceModelLoader> make_gigaam_asr_loader() {
@@ -599,7 +706,11 @@ std::shared_ptr<runtime::IVoiceModelLoader> make_gigaam_asr_loader() {
     };
     config.create_session = [](const runtime::TaskSpec & task, const runtime::SessionOptions & options,
                                std::shared_ptr<const GigaAMAssets> assets,
-                               std::shared_ptr<const model_spec::ModelContract> contract) {
+                               std::shared_ptr<const model_spec::ModelContract> contract)
+        -> std::unique_ptr<runtime::IVoiceTaskSession> {
+        if (assets->zapformer && task.mode == runtime::RunMode::Offline) {
+            return std::make_unique<BatchedGigaAMSession>(task, options, std::move(assets), std::move(contract));
+        }
         return std::make_unique<GigaAMSession>(task, options, std::move(assets), std::move(contract));
     };
     return runtime::make_spec_backed_voice_loader(std::move(config));

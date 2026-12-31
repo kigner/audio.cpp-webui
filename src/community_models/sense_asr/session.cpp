@@ -1,4 +1,5 @@
 #include "engine/community_models/sense_asr/session.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/community_models/sense_asr/word_timestamps.h"
 
 #include "engine/framework/assets/bundled_assets.h"
@@ -143,8 +144,8 @@ SenseAsrDecodedTokens decode_ctc(const std::vector<float> &logits,
                                  int64_t frames, int64_t vocab_size,
                                  int64_t blank_id,
                                  const std::vector<std::string> &vocab,
-                                 bool keep_tags, bool timestamps,
-                                 int64_t prefix_frames) {
+                                 bool keep_tags,
+                                 std::vector<decoders::CtcTokenSpan> &spans) {
   SenseAsrDecodedTokens decoded;
   if (frames <= 0 || vocab_size <= 0) {
     return decoded;
@@ -152,12 +153,9 @@ SenseAsrDecodedTokens decode_ctc(const std::vector<float> &logits,
   std::vector<int32_t> ids;
   ids.reserve(static_cast<size_t>(frames));
   const auto frame_ids = decoders::CtcHostDecoder::frame_ids(logits.data(), frames, vocab_size);
-  const auto spans = decoders::CtcHostDecoder(static_cast<int32_t>(blank_id)).decode(frame_ids);
+  spans = decoders::CtcHostDecoder(static_cast<int32_t>(blank_id)).decode(frame_ids);
   for (const auto & span : spans) {
     ids.push_back(span.id);
-  }
-  if (timestamps && !vocab.empty()) {
-    decoded.words = group_words(spans, vocab, prefix_frames);
   }
   if (std::getenv("SENSE_ASR_DUMP_IDS") != nullptr) {
     std::string s = "ids(" + std::to_string(frames) + "):";
@@ -214,23 +212,13 @@ SenseAsrDecodedTokens decode_ctc(const std::vector<float> &logits,
   return decoded;
 }
 
-bool ascii_word_boundary(const std::string &text, bool front) {
-  if (text.empty()) {
-    return false;
-  }
-  const unsigned char value =
-      static_cast<unsigned char>(front ? text.front() : text.back());
-  return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') ||
-         (value >= 'a' && value <= 'z');
-}
-
 void append_chunk_text(std::string &merged, std::string chunk) {
   chunk = engine::io::trim_ascii_whitespace(std::move(chunk));
   if (chunk.empty()) {
     return;
   }
-  if (!merged.empty() && ascii_word_boundary(merged, false) &&
-      ascii_word_boundary(chunk, true)) {
+  if (!merged.empty() && text::is_ascii_alnum(merged.back()) &&
+      text::is_ascii_alnum(chunk.front())) {
     merged.push_back(' ');
   }
   merged += chunk;
@@ -320,6 +308,13 @@ void SenseAsrSession::prepare(
 }
 
 runtime::TaskResult SenseAsrSession::run(const runtime::TaskRequest &request) {
+  const auto wall_start = Clock::now();
+  auto result = run_offline_request(request);
+  debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start));
+  return result;
+}
+
+runtime::TaskResult SenseAsrSession::run_offline_request(const runtime::TaskRequest &request) {
   require_prepared("SenseVoice run()");
   if (task_.mode != runtime::RunMode::Offline) {
     throw std::runtime_error("SenseVoice run() requires an offline session");
@@ -477,7 +472,7 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
     return {};
   }
   if (mode == engine::audio::AudioChunkMode::QuietEnergy) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice supports audio_chunk_mode=auto, fixed, or none");
   }
   const auto &audio = *request.audio_input;
@@ -488,7 +483,7 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
         engine::audio::parse_audio_chunk_seconds_override(request.options)
             .value_or(kDefaultChunkSeconds);
     if (!(seconds > 0.0F)) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "SenseVoice audio_chunk_duration_sec must be positive");
     }
     const auto vad_options = engine::audio::VadAudioChunkOptions{
@@ -501,7 +496,7 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
             std::llround(0.25 * static_cast<double>(audio.sample_rate))),
     };
     if (vad_options.max_chunk_samples <= 0) {
-      throw std::runtime_error(
+      throw runtime::InvalidRequestError(
           "SenseVoice audio_chunk_duration_sec produced an empty chunk");
     }
     const auto spans =
@@ -517,19 +512,19 @@ SenseAsrSession::audio_chunk_plan(const runtime::TaskRequest &request) {
       engine::audio::parse_audio_chunk_seconds_override(request.options)
           .value_or(kDefaultChunkSeconds);
   if (!(seconds > 0.0F)) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice audio_chunk_duration_sec must be positive");
   }
   const double sample_count =
       static_cast<double>(seconds) * static_cast<double>(audio.sample_rate);
   if (sample_count >=
       static_cast<double>(std::numeric_limits<int64_t>::max())) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice audio_chunk_duration_sec is too large");
   }
   const int64_t samples = static_cast<int64_t>(std::llround(sample_count));
   if (samples <= 0) {
-    throw std::runtime_error(
+    throw runtime::InvalidRequestError(
         "SenseVoice audio_chunk_duration_sec produced an empty chunk");
   }
   const auto chunks = engine::audio::plan_audio_chunks(
@@ -589,21 +584,21 @@ runtime::TaskResult SenseAsrSession::run_single(const AsrRequest &request) {
   const auto encoder_end = Clock::now();
 
   const auto decode_start = Clock::now();
+  std::vector<decoders::CtcTokenSpan> spans;
   const auto decoded =
       decode_ctc(encoded.logits, encoded.frames, encoded.vocab_size,
                  assets_->config.encoder.blank_id, assets_->config.vocab,
-                 request.transcription.keep_tags,
-                 request.transcription.return_timestamps,
-                 static_cast<int64_t>(queries.size()));
+                 request.transcription.keep_tags, spans);
   const auto decode_end = Clock::now();
 
   runtime::TaskResult result;
   result.text_output = runtime::Transcript{decoded.text, decoded.language};
-  if (!decoded.words.empty()) {
+  if (request.transcription.return_timestamps) {
     const auto &frontend = assets_->config.frontend;
-    result.word_timestamps = word_timestamps_from_frames(
-        decoded.words, frontend.frame_shift_ms * frontend.lfr_n,
-        request.audio.sample_rate, audio_frame_count(request.audio));
+    const double samples = static_cast<double>(frontend.frame_shift_ms * frontend.lfr_n) *
+                           request.audio.sample_rate / 1000.0;
+    result.word_timestamps = word_timestamps(spans, assets_->config.vocab, queries.size(),
+                                             samples, audio_frame_count(request.audio));
   }
 
   debug::timing_log_scalar("sense_asr.resample_ms",
@@ -614,7 +609,9 @@ runtime::TaskResult SenseAsrSession::run_single(const AsrRequest &request) {
                            debug::elapsed_ms(encoder_start, encoder_end));
   debug::timing_log_scalar("sense_asr.decode_ms",
                            debug::elapsed_ms(decode_start, decode_end));
-  debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start));
+  if (task_.mode == runtime::RunMode::Streaming) {
+    debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start));
+  }
   debug::trace_log_scalar("sense_asr.audio_input_frames",
                           audio_frame_count(request.audio));
   debug::trace_log_scalar("sense_asr.frontend_frames", features.frames);

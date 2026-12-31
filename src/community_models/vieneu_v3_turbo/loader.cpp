@@ -13,18 +13,6 @@
 namespace engine::models::vieneu_v3_turbo {
 namespace {
 
-std::vector<std::string> supported_languages(const VieNeuTTSConfig & config) {
-    std::vector<std::string> languages;
-    languages.reserve(config.talker.codec_language_id.size() + 1);
-    languages.push_back("Auto");
-    for (const auto & [language, id] : config.talker.codec_language_id) {
-        (void) id;
-        languages.push_back(language);
-    }
-    std::sort(languages.begin() + 1, languages.end());
-    return languages;
-}
-
 runtime::ModelMetadata metadata(const VieNeuTTSAssets & assets) {
     runtime::ModelMetadata out;
     out.family = kFamily;
@@ -37,11 +25,11 @@ runtime::CapabilitySet capabilities(const VieNeuTTSAssets & assets) {
     runtime::CapabilitySet out;
     if (assets.config.variant == VieNeuTTSVariant::Base) {
         out.supported_tasks = {
-            {runtime::VoiceTaskKind::Tts, {runtime::RunMode::Offline}},
+            {runtime::VoiceTaskKind::Tts, {runtime::RunMode::Offline, runtime::RunMode::Streaming}},
         };
         out.supports_speaker_reference = true;
     }
-    out.languages = supported_languages(assets.config);
+    out.languages = {"Auto", "en", "vi"};
     return out;
 }
 
@@ -81,12 +69,13 @@ runtime::ModelCliInterface cli(const VieNeuTTSAssets &) {
         {"vieneu_v3_turbo.weight_type", "native|f32|f16|bf16|q8_0", "Shared talker matmul storage. Default: native.", false, "native"},
         {"vieneu_v3_turbo.conv_weight_type", "native|f32|f16", "Speaker encoder convolution weight storage. Default: f32.", false, "f32"},
         {"vieneu_v3_turbo.talker_weight_type", "native|f32|f16|bf16|q8_0", "Talker matmul storage; inherits weight_type when omitted."},
-        {"vieneu_v3_turbo.talker_graph_arena_mb", "int", "Talker graph metadata arena. Size in MiB; must be positive. Default: 256.", false, "256", "1"},
+        {"vieneu_v3_turbo.code_predictor_backend", "auto|cpu", "Backend for the talker acoustic code predictor (auto = session backend, cpu = run code predictor on CPU to avoid per-step GPU launch/sync overhead). Default: auto.", false, "auto"},
+        {"vieneu_v3_turbo.talker_graph_arena_mb", "int", "Talker graph metadata arena. Size in MiB; must be positive. Default: 32.", false, "32", "1"},
         {"vieneu_v3_turbo.speech_decoder_graph_arena_mb", "int", "Codec decoder graph metadata arena. Size in MiB; must be positive. Default: 32.", false, "32", "1"},
         {"vieneu_v3_turbo.speaker_encoder_graph_arena_mb", "int", "Speaker encoder graph metadata arena. Size in MiB; must be positive. Default: 32.", false, "32", "1"},
-        {"vieneu_v3_turbo.talker_constant_context_mb", "int", "Talker constant metadata context. Size in MiB; must be positive. Default: 4096.", false, "4096", "1"},
-        {"vieneu_v3_turbo.code_predictor_constant_context_mb", "int", "Code predictor constant metadata context. Size in MiB; must be positive. Default: 1536.", false, "1536", "1"},
-        {"vieneu_v3_turbo.speech_decoder_constant_context_mb", "int", "Codec decoder constant metadata context. Size in MiB; must be positive. Default: 1536.", false, "1536", "1"},
+        {"vieneu_v3_turbo.talker_constant_context_mb", "int", "Talker constant metadata context. Size in MiB; must be positive. Default: 4.", false, "4", "1"},
+        {"vieneu_v3_turbo.code_predictor_constant_context_mb", "int", "Code predictor constant metadata context. Size in MiB; must be positive. Default: 4.", false, "4", "1"},
+        {"vieneu_v3_turbo.speech_decoder_constant_context_mb", "int", "Codec decoder constant metadata context. Size in MiB; must be positive. Default: 4.", false, "4", "1"},
     };
     return out;
 }
@@ -104,7 +93,7 @@ public:
     runtime::CapabilitySet advertised_capabilities() const override {
         runtime::CapabilitySet out;
         out.supported_tasks = {
-            {runtime::VoiceTaskKind::Tts, {runtime::RunMode::Offline}},
+            {runtime::VoiceTaskKind::Tts, {runtime::RunMode::Offline, runtime::RunMode::Streaming}},
             {runtime::VoiceTaskKind::VoiceDesign, {runtime::RunMode::Offline}},
         };
         out.supports_speaker_reference = true;
@@ -203,8 +192,8 @@ runtime::SessionOptions map_legacy_session_options(const runtime::SessionOptions
 std::unique_ptr<runtime::IVoiceTaskSession> VieNeuTTSLoadedModel::create_task_session(
     const runtime::TaskSpec & task,
     const runtime::SessionOptions & options) const {
-    if (task.mode != runtime::RunMode::Offline) {
-        throw std::runtime_error("VieNeu-TTS TTS only supports offline sessions");
+    if (task.mode != runtime::RunMode::Offline && task.mode != runtime::RunMode::Streaming) {
+        throw std::runtime_error("VieNeu-TTS TTS supports offline and streaming sessions");
     }
     if (assets_->config.variant == VieNeuTTSVariant::Base && task.task != runtime::VoiceTaskKind::Tts) {
         throw std::runtime_error("VieNeu-TTS base TTS model only supports the Tts task");

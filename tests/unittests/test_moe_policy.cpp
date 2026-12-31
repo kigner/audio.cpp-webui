@@ -118,15 +118,28 @@ void cpu_share_ranking_and_lifecycle() {
 
 void option_contracts() {
     using engine::runtime::resolve_moe_options;
-    for (const auto & family : {"fish_drama3", "ming3_audio", "nemotron_transcribe", "zonos2", "zonos3"}) {
+    for (const auto & family : {"fish_drama3", "ming3_audio", "nemotron_transcribe", "zonos2", "zonos3", "zonos3_small"}) {
         moe::EngineConfig defaults;
         const auto baseline = resolve_moe_options({}, family, defaults, 6);
         require(baseline.residency == defaults.residency && baseline.cache_slots == defaults.cache_slots && baseline.cpu_layers == defaults.cpu_layers, "omitted controls changed model defaults");
         const std::string prefix = std::string(family) + ".";
+        require(!baseline.host_cache_slots && resolve_moe_options({{"moe_disk_experts", "true"},
+            {"moe_host_expert_cache_size", "16"}}, family, defaults, 6).host_cache_slots == 16,
+            "bounded host cache must be opt-in");
+        require(baseline.overlap_prefill && !resolve_moe_options({{"moe_overlap_prefill", "false"}}, family, defaults, 6).overlap_prefill,
+            "overlapped prefill must default on and parse false");
+        require(!baseline.pread_experts && !resolve_moe_options({{"moe_disk_expert_pread", "false"}}, family, defaults, 6).pread_experts,
+            "disk expert pread must be opt-in");
+#if defined(__APPLE__)
+        require(resolve_moe_options({{"moe_disk_experts", "true"}, {"moe_disk_expert_pread", "true"}},
+            family, defaults, 6).pread_experts, "disk expert pread was not enabled for staged experts");
+#endif
         const auto translated = resolve_moe_options({{"moe_disk_experts", "true"}, {prefix + "pin_experts", "false"},
             {"moe_expert_cache_size", "4"}, {prefix + "disk_expert_read_threads", "2"},
             {"moe_cpu_expert_layers", "2"}, {"moe_cpu_share", "0.5"}}, family, defaults, 6);
         require(translated.residency == moe::Residency::Staged && !translated.pin_host_weights && translated.cache_slots == 4 && translated.read_threads == 2 && translated.cpu_layers == std::vector<size_t>({0, 1}), "legacy controls lost residency/whole-layer semantics");
+        require(!baseline.map_cpu_experts && resolve_moe_options({{"moe_cpu_expert_mmap", "true"}}, family, defaults, 6).map_cpu_experts &&
+            resolve_moe_options({{prefix + "cpu_expert_mmap", "true"}}, family, defaults, 6).map_cpu_experts, "CPU expert mmap is not off by default or its spellings are not parsed");
         require(translated.policies.placement.name == "placement_cpu_share" && translated.policies.placement.parameters.at("share") == "0.5", "legacy CPU share was not translated to placement selection");
         bool conflict = false;
         try { (void)resolve_moe_options({{"moe_disk_experts", "true"}, {prefix + "disk_experts", "false"}}, family, defaults, 6); }
@@ -138,6 +151,15 @@ void option_contracts() {
     require(combined.placement.parameters.at("share") == "0.5" && combined.eviction.parameters.at("decay_steps") == "128", "stage-scoped parameters collided");
     const std::vector<Options> invalid{
         {{"moe_cpu_expert_layers", "-1"}}, {{"test.cpu_expert_layers", "5"}},
+        {{"moe_host_expert_cache_size", "-1"}}, {{"moe_host_expert_cache_size", "16"}},
+        {{"moe_disk_experts", "true"}, {"moe_pin_experts", "true"}, {"moe_host_expert_cache_size", "16"}},
+        {{"moe_disk_experts", "true"}, {"moe_disk_expert_pread", "invalid"}},
+        {{"moe_disk_expert_pread", "true"}},
+        {{"moe_disk_experts", "true"}, {"moe_disk_expert_pread", "true"}, {"moe_pin_experts", "true"}},
+        {{"moe_disk_experts", "true"}, {"moe_disk_expert_pread", "true"}, {"moe_host_expert_cache_size", "16"}},
+#if !defined(__APPLE__)
+        {{"moe_disk_experts", "true"}, {"moe_disk_expert_pread", "true"}},
+#endif
         {{"moe_expert_cache_size", "0"}}, {{"moe_disk_expert_read_threads", "65"}},
         {{"moe_cpu_share", "-0.1"}}, {{"moe_cpu_share", "1.1"}}, {{"moe_cpu_share", "nan"}},
         {{"moe_policy", "placement_cpu_share,placement_cost_aware"}}, {{"moe_policy", "cache_frequency_aware,cache_frequency_aware"}},

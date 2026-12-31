@@ -21,13 +21,24 @@ namespace minitts::server {
 
 using ServerClock = std::chrono::steady_clock;
 
+// Parses a request body the caller sent. A body that is not JSON is the
+// caller's to fix, so it throws engine::runtime::InvalidRequestError (400).
+engine::io::json::Value parse_request_body(std::string_view text);
+// The request's "model" string; a missing or non-string field throws
+// engine::runtime::InvalidRequestError (400).
+std::string require_request_model_id(const engine::io::json::Value &body);
 std::optional<int>
 parse_busy_timeout_override(const engine::io::json::Value &body);
 bool model_accepts_request_option(
     std::string_view family, std::string_view option,
     const std::optional<std::filesystem::path> &model_spec_override,
     const std::filesystem::path &model_path);
-std::string model_request_params_json(
+struct ModelDiscoveryJson {
+    std::string request = "[]";
+    std::string session = "[]";
+    std::string spec;  // Empty when no contract is available.
+};
+ModelDiscoveryJson model_discovery_json(
     std::string_view family,
     const std::optional<std::filesystem::path> &model_spec_override,
     const std::filesystem::path &model_path);
@@ -61,6 +72,9 @@ struct SpeechRequestContext {
   const std::unordered_map<std::string, std::string> &default_options;
 };
 
+// Reads a /v1/audio/speech body. Everything it reads is what the caller sent,
+// so a missing, ill-typed or out-of-range field throws
+// engine::runtime::InvalidRequestError (400).
 engine::runtime::TaskRequest build_speech_request(
     const engine::io::json::Value &body,
     const SpeechRequestContext &context);
@@ -75,6 +89,7 @@ std::string query_param(const std::string &query, const std::string &key);
 std::string decoded_query_param(const std::string &query,
                                 const std::string &key);
 const char *backend_name(engine::core::BackendType type);
+HttpResponse openapi_response();
 HttpResponse ui_service_worker_retirement_response();
 std::string
 options_json(const std::unordered_map<std::string, std::string> &options);
@@ -122,6 +137,38 @@ diarization_event_json(const std::vector<engine::runtime::SpeakerTurn> &turns,
                        const std::optional<double> &ttft_ms = std::nullopt);
 void write_transcript_detail_fields(std::ostringstream &out,
                                     const engine::runtime::TaskResult &result);
+// The options field of the details routes (multipart field, or query parameter on /live/details): a JSON object
+// of model request options. Throws InvalidRequestError when the text is not one.
+engine::io::json::Value detail_options_object(const std::string &text);
+// OpenAI's chunking_strategy ({"type":"server_vad","silence_duration_ms":N}) as model request options
+// (endpoint_silence_ms); throws InvalidRequestError for settings the server cannot honour or values that do not
+// read. "" gives no options.
+std::unordered_map<std::string, std::string> chunking_strategy_options(const std::string &value);
+std::unordered_map<std::string, std::string> chunking_strategy_options(const engine::io::json::Value &strategy);
+// The richer events of a /details transcription stream, next to the text deltas of the plain stream:
+// transcript.words.delta for the words a model has settled, input_audio_buffer.speech_started / speech_stopped
+// for voice activity, transcript.text.segment for closed segments, and a final transcript.text.done with the
+// fields of the non-streaming /v1/audio/transcriptions/details response.
+class DetailStreamEvents {
+public:
+  explicit DetailStreamEvents(int sample_rate) : sample_rate_(sample_rate) {}
+  std::vector<std::string> events(const engine::runtime::StreamEvent &event);
+  // The closing events: the words of the final result the stream has not sent as they are (held back or
+  // changed), then transcript.text.done.
+  std::vector<std::string> final_events(const engine::runtime::TaskResult &result, const std::string &timing);
+
+private:
+  // A transcript.words.delta that brings the client's list to the first `settled` words of model_, if it differs.
+  std::optional<std::string> words_delta(size_t settled);
+
+  int sample_rate_;
+  // The model's word list as of its latest update, and the list as the client holds it.
+  std::vector<engine::runtime::WordTimestamp> model_;
+  std::vector<engine::runtime::WordTimestamp> sent_;
+  // Whether the last word of model_ may still change (a cumulative update that did not say otherwise).
+  bool last_word_open_ = false;
+  int64_t next_segment_ = 0;
+};
 std::string
 task_result_json_with_timing(const engine::runtime::TaskResult &result,
                              const std::string &timing);
@@ -144,5 +191,10 @@ engine::runtime::TaskRequest build_openai_transcription_request(
 std::optional<std::filesystem::path>
 find_repository_root(const std::filesystem::path &request_base,
                      const std::filesystem::path &resource_anchor);
+// Resolve the "embeddings" directory next to a model's weights. For a file path
+// (e.g. a standalone .gguf), embeddings live alongside the file in its parent
+// directory; for a directory path, they live directly inside that directory.
+std::filesystem::path
+resolve_model_embeddings_dir(const std::filesystem::path &model_path);
 
 } // namespace minitts::server

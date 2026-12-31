@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <vector>
 
 namespace engine::audio {
@@ -61,6 +62,7 @@ struct WavWriteOptions {
     // Dither is generated from a deterministic per-call sequence so a written
     // file is reproducible; change the seed to decorrelate repeated renders.
     uint64_t dither_seed = 0x9E3779B97F4A7C15ULL;
+    float output_gain_db = 0.0F;
 };
 
 // Smoothed lookahead peak limiter, for callers that need to manage peaks before
@@ -76,6 +78,13 @@ float apply_lookahead_limiter_in_place(
 
 int wav_sample_format_bit_depth(WavSampleFormat format);
 const char * wav_sample_format_name(WavSampleFormat format);
+
+void write_wav(
+    std::ostream & out,
+    int sample_rate,
+    int channel_count,
+    const std::vector<float> & audio,
+    const WavWriteOptions & options = {});
 
 void write_wav(
     const std::filesystem::path & path,

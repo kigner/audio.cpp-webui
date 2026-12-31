@@ -1,6 +1,7 @@
 #include "engine/community_models/xtts_v2/tokenizer_text.h"
+#include "engine/framework/text/language.h"
 #include "engine/community_models/xtts_v2/assets.h"
-#include "engine/framework/text/utf8.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/framework/text/text_normalization.h"
 
 #include <algorithm>
@@ -8,26 +9,20 @@
 #include <cstring>
 #include <climits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <cstdio>
 
 #include "gguf.h"
+#include "engine/framework/io/text.h"
 
 namespace engine::models::xtts_v2 {
 namespace {
 
-static const char* k_languages[] = {
+const std::vector<std::string> k_languages = {
     "en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar",
     "zh-cn", "hu", "ko", "ja", "hi"
 };
-static const int k_n_languages = sizeof(k_languages) / sizeof(k_languages[0]);
-
-int xtts_v2_language_index_impl(const char* language) {
-    for (int i = 0; i < k_n_languages; i++) {
-        if (std::strcmp(k_languages[i], language) == 0) return i;
-    }
-    return -1;
-}
 
 // ---------- abbreviation expansion ----------
 // Reference: _abbreviations[lang] - regex \b(abbrev)\. -> replacement (word-boundary
@@ -173,13 +168,6 @@ static std::string expand_symbols(const std::string& text, int lang_idx) {
 }
 
 // ---------- helpers ----------
-static std::string lowercase(const std::string& text) {
-    std::string result = text;
-    std::transform(result.begin(), result.end(), result.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    return result;
-}
-
 // ---------- GGUF metadata reader (minimal, no external dep) ----------
 static std::vector<std::string> gguf_kv_str_array(gguf_context* gctx, const char* key) {
     int ki = gguf_find_key(gctx, key);
@@ -244,14 +232,10 @@ static std::vector<int32_t> bpe_encode(const XttSv2BpeVocab* tok, const std::str
             // linked-list symbols
             struct sym { std::string text; int next = -1; };
             std::vector<sym> symbols;
-            symbols.reserve(seg.text.size());
-            engine::text::utf8_codepoint_count(seg.text, "XTTS v2 text");
-            for (size_t i = 0; i < seg.text.size();) {
-                size_t end = i + 1;
-                while (end < seg.text.size() && engine::text::is_utf8_continuation(static_cast<unsigned char>(seg.text[end]))) ++end;
-                symbols.push_back({seg.text.substr(i, end - i),
-                    end < seg.text.size() ? static_cast<int>(symbols.size() + 1) : -1});
-                i = end;
+            const auto pieces = engine::text::codepoint_spans(seg.text);
+            symbols.reserve(pieces.size());
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                symbols.push_back({std::string(pieces[i].text), i + 1 < pieces.size() ? static_cast<int>(i + 1) : -1});
             }
 
             bool changed = true;
@@ -309,8 +293,8 @@ bool load_xtts_v2_tokenizer(XttSv2BpeVocab* tok, const std::filesystem::path& gg
 
     // Language tokens
     tok->lang_tokens.clear();
-    for (int i = 0; i < k_n_languages; i++) {
-        std::string lt = "[" + std::string(k_languages[i]) + "]";
+    for (const auto & code : k_languages) {
+        std::string lt = "[" + code + "]";
         bool found = false;
         for (int j = 0; j < (int)tok->id_to_token.size(); j++) {
             if (tok->id_to_token[j] == lt) { tok->lang_tokens.push_back(j); found = true; break; }
@@ -353,7 +337,7 @@ bool load_xtts_v2_tokenizer(XttSv2BpeVocab* tok, const std::filesystem::path& gg
 
 std::vector<int32_t> tokenize_xtts_v2(const XttSv2BpeVocab* tok, const std::string& text, const char* language) {
     std::string lang_code = language && language[0] ? language : "en";
-    int lang_idx = xtts_v2_language_index_impl(lang_code.c_str());
+    int lang_idx = xtts_v2_language_index(lang_code.c_str());
     if (lang_idx < 0) { lang_idx = 0; lang_code = "en"; }
 
     // Preprocess: prepend [{lang}], replace spaces with [SPACE]
@@ -521,11 +505,11 @@ static std::string expand_numbers_en(const std::string& text) {
 }
 
 std::string normalize_xtts_v2_text(const std::string& text, const char* language) {
-    int lang_idx = (language && language[0]) ? xtts_v2_language_index_impl(language) : 0;
+    int lang_idx = (language && language[0]) ? xtts_v2_language_index(language) : 0;
     if (lang_idx < 0) lang_idx = 0;
 
     std::string result = text;
-    result = lowercase(result);
+    result = engine::io::lowercase_ascii(result);
     if (lang_idx == 0 || lang_idx == -1) result = expand_numbers_en(result);
     result = expand_abbreviations(result, lang_idx);
     result = expand_symbols(result, lang_idx);
@@ -534,7 +518,7 @@ std::string normalize_xtts_v2_text(const std::string& text, const char* language
 }
 
 int xtts_v2_language_index(const char* language) {
-    return xtts_v2_language_index_impl(language);
+    return text::language_index(k_languages, language);
 }
 
 } // namespace engine::models::xtts_v2

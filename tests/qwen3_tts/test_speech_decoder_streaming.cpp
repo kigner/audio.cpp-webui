@@ -8,6 +8,44 @@
 #include <iostream>
 #include <stdexcept>
 
+namespace {
+
+// The decoder under test runs its convolutions through conv1d_direct: decode() against the ggml graphs, from one
+// frame (shorter than the history of a dilated convolution) to two chunks. Prints the SNR.
+void check_direct(
+    const engine::models::qwen3_tts::Qwen3TTSAssets & assets, engine::core::ExecutionContext & execution,
+    const engine::codecs::Qwen3SpeechCodes & codes, const engine::codecs::Qwen3SpeechTokenizerDecoderRuntime & direct,
+    engine::assets::TensorStorageType storage, engine::assets::TensorStorageType conv_storage, double tolerance) {
+    constexpr size_t arena = 64 * 1024 * 1024;
+    const engine::codecs::Qwen3SpeechTokenizerDecoderRuntime graph(
+        assets.speech_tokenizer_weights,
+        engine::codecs::parse_qwen3_audio_tokenizer_decoder_config(assets.resources.parse_json("speech_tokenizer_config")),
+        execution, arena, arena, storage, conv_storage, false);
+    for (const int64_t frames : {int64_t{1}, int64_t{2}, int64_t{13}, codes.frames, int64_t{330}}) {
+        auto part = codes;
+        part.frames = frames;
+        part.codes.clear();
+        for (int64_t i = 0; i < frames * codes.code_groups; ++i) {
+            part.codes.push_back(codes.codes[static_cast<size_t>(i) % codes.codes.size()]);
+        }
+        const auto expected = graph.decode(part).samples;
+        const auto audio = direct.decode(part).samples;
+        if (audio.size() != expected.size()) throw std::runtime_error("conv1d_direct decoder output length differs");
+        double signal = 0.0, noise = 0.0;
+        for (size_t i = 0; i < audio.size(); ++i) {
+            if (!std::isfinite(audio[i])) throw std::runtime_error("nonfinite conv1d_direct audio");
+            signal += static_cast<double>(expected[i]) * expected[i];
+            noise += (static_cast<double>(audio[i]) - expected[i]) * (static_cast<double>(audio[i]) - expected[i]);
+        }
+        const double relative = std::sqrt(noise / signal);
+        std::cout << "conv1d_direct frames=" << frames << " relative_rmse=" << relative << " (" << -20.0 * std::log10(relative)
+                  << " dB)" << std::endl;
+        if (!(relative <= tolerance)) throw std::runtime_error("conv1d_direct decoder differs from the ggml graphs");
+    }
+}
+
+}  // namespace
+
 // Integration test with real decoder weights and identical input codes. Request
 // sampling is deliberately outside this test so decoder errors cannot be hidden
 // by different autoregressive trajectories between offline and streaming modes.
@@ -16,6 +54,7 @@ int main(int argc, char ** argv) {
     try {
         std::string model, text;
         bool native = false;
+        auto direct = engine::modules::conv1d_direct::Policy::Off;
         auto conv_storage = engine::assets::TensorStorageType::F32;
         engine::core::BackendConfig backend;
         backend.threads = 8;
@@ -25,6 +64,7 @@ int main(int argc, char ** argv) {
             if (arg == "--model" && i + 1 < argc) model = argv[++i];
             else if (arg == "--text" && i + 1 < argc) text = argv[++i];
             else if (arg == "--native") native = true;
+            else if (arg == "--conv1d-direct" && i + 1 < argc) direct = engine::modules::conv1d_direct::parse_policy(argv[++i]);
             else if (arg == "--conv-type" && i + 1 < argc) {
                 const std::string value(argv[++i]);
                 if (value == "f32") conv_storage = engine::assets::TensorStorageType::F32;
@@ -35,7 +75,8 @@ int main(int argc, char ** argv) {
                 const std::string value(argv[++i]);
                 if (value == "cuda") backend.type = engine::core::BackendType::Cuda;
                 else if (value == "cpu") backend.type = engine::core::BackendType::Cpu;
-                else throw std::runtime_error("test backend must be cpu or cuda");
+                else if (value == "vulkan") backend.type = engine::core::BackendType::Vulkan;
+                else throw std::runtime_error("test backend must be cpu, cuda or vulkan");
             } else if (arg == "--log" && i + 1 < argc) {
                 logging.enabled = true;
                 logging.file_path = argv[++i];
@@ -83,12 +124,32 @@ int main(int argc, char ** argv) {
         engine::codecs::Qwen3SpeechTokenizerDecoderRuntime decoder(
             assets->speech_tokenizer_weights,
             engine::codecs::parse_qwen3_audio_tokenizer_decoder_config(assets->resources.parse_json("speech_tokenizer_config")),
-            execution, arena, arena, storage, conv_storage, false, true);
+            execution, arena, arena, storage, conv_storage, false, true, direct);
+        // Q8_0 layers quantize activations and amplify the different rounding: 0.0023 at worst. The ggml graphs with F16
+        // convolutions round the weights, conv1d_direct keeps F32: 0.006 at worst, on a single frame.
+        if (direct != engine::modules::conv1d_direct::Policy::Off) {
+            const bool exact = !native && conv_storage == engine::assets::TensorStorageType::F32;
+            check_direct(*assets, execution, codes, decoder, storage, conv_storage, exact ? 1.0e-4 : native ? 0.01 : 0.02);
+        }
         const auto reference = decoder.decode(codes);
         const size_t samples_per_frame = reference.samples.size() / static_cast<size_t>(codes.frames);
         if (samples_per_frame * codes.frames != reference.samples.size()) {
             throw std::runtime_error("offline decoder output is not frame aligned");
         }
+        auto first = codes;
+        first.frames = 4;
+        first.codes.resize(first.frames * first.code_groups);
+        const auto initial = decoder.decode_stream_chunk(first, 0, first.frames);
+        if (decoder.cached_graph_count() < 2) throw std::runtime_error("missing offline or streaming graph");
+        for (int i = 0; i < 2; ++i) {
+            decoder.release_runtime_graphs();
+            if (decoder.cached_graph_count() != 0) throw std::runtime_error("decoder graph retained after release");
+        }
+        if (decoder.decode(codes).samples != reference.samples ||
+            decoder.decode_stream_chunk(first, 0, first.frames).samples != initial.samples) {
+            throw std::runtime_error("decoder output changed after release and reprepare");
+        }
+
         for (const bool with_reference : {false, true}) {
             for (const int64_t cap : {1, 4, 12}) {
                 for (const bool grow : {false, true}) {

@@ -1,10 +1,12 @@
 #include "engine/community_models/confucius4_r2t2/session.h"
+#include "engine/framework/runtime/language.h"
 
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/community_models/confucius4_r2t2/text_postprocess.h"
+#include "engine/framework/text/codepoints.h"
 
 #include <algorithm>
 #include <chrono>
@@ -69,9 +71,15 @@ int64_t audio_frame_count(const runtime::AudioBuffer & audio) {
     return static_cast<int64_t>(audio.samples.size() / static_cast<size_t>(audio.channels));
 }
 
-bool language_is_supported(const R2T2ASRAssets & assets, const std::string & language) {
+std::string request_language(const R2T2ASRAssets & assets, const runtime::TaskRequest & request) {
+    const auto raw = runtime::option_or_text_language(request.options, request.text_input).value_or("");
+    if (raw.empty() || raw == "Auto" || raw == "auto") return {};
+    const auto language = resolve_language(raw);
     const auto & supported = assets.config.supported_languages;
-    return std::find(supported.begin(), supported.end(), language) != supported.end();
+    if (std::find(supported.begin(), supported.end(), language) == supported.end()) {
+        throw std::runtime_error("R2T2 ASR language is not supported by this model: " + raw);
+    }
+    return language;
 }
 
 // Log-mel values are mel-major ([mel_bins][frames]); slice frames [begin, end).
@@ -217,23 +225,14 @@ R2T2ASRRequest R2T2ASRSession::make_request(const runtime::TaskRequest & request
     out.generation.max_new_tokens = assets_->config.max_new_tokens;
     if (request.text_input.has_value()) {
         out.context = request.text_input->text;
-        out.language = request.text_input->language;
-    }
-    if (const auto value = runtime::find_option(request.options, {"language"})) {
-        out.language = *value == "Auto" ? std::string() : *value;
     }
     if (const auto value = runtime::parse_int_option(request.options, {"max_tokens"})) {
         out.generation.max_new_tokens = *value;
         if (out.generation.max_new_tokens <= 0) {
-            throw std::runtime_error("R2T2 ASR max_tokens must be positive");
+            throw runtime::InvalidRequestError("R2T2 ASR max_tokens must be positive");
         }
     }
-    if (!out.language.empty()) {
-        out.language = resolve_language(out.language);
-        if (!language_is_supported(*assets_, out.language)) {
-            throw std::runtime_error("R2T2 ASR language is not supported by this model: " + out.language);
-        }
-    }
+    out.language = request_language(*assets_, request);
     return out;
 }
 
@@ -255,6 +254,7 @@ R2T2ASRResult R2T2ASRSession::run_single(const R2T2ASRRequest & request) {
 }
 
 runtime::TaskResult R2T2ASRSession::run(const runtime::TaskRequest & request) {
+    const auto wall_start = std::chrono::steady_clock::now();
     require_prepared("R2T2 ASR run()");
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("R2T2 ASR run() requires an offline session");
@@ -300,6 +300,7 @@ runtime::TaskResult R2T2ASRSession::run(const runtime::TaskRequest & request) {
         merged.text_output = runtime::Transcript{"", ""};
     }
     merged.text_output->text = text.str();
+    debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start));
     return merged;
 }
 
@@ -381,7 +382,7 @@ std::string R2T2ASRSession::decode_rollback_prefix(
         const int64_t end_index = std::max<int64_t>(0, static_cast<int64_t>(ids.size()) - k);
         std::string prefix;
         if (end_index > 0) {
-            prefix = sanitize_utf8_lossy(tokenizer_.decode(std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(end_index))));
+            prefix = tokenizer_.decode(std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(end_index)));
         }
         if (prefix.find(kReplacementChar) == std::string::npos) {
             return prefix;
@@ -411,7 +412,7 @@ std::string R2T2ASRSession::build_stream_prefix(bool final_flush) const {
             return {};
         }
         const int64_t end_index = std::max<int64_t>(1, static_cast<int64_t>(ids.size()) - stream_config_.unfixed_token_num);
-        return truncate_at_pipe(sanitize_utf8_lossy(tokenizer_.decode(std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(end_index)))));
+        return truncate_at_pipe(tokenizer_.decode(std::vector<int32_t>(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(end_index))));
     }
     int64_t k = stream_config_.unfixed_token_num;
     if (stream_config_.rollback_punctuation && ends_with_rollback_punctuation(raw_truncated)) {
@@ -443,7 +444,6 @@ R2T2ASRSession::StreamOutcome R2T2ASRSession::decode_stream_chunk(bool final_flu
     debug::trace_log_scalar("confucius4_r2t2.stream.cached_prefix_steps", cached_prefix_steps);
     std::string generated = generate_text(prompt, embeddings, cached_prefix_steps);
     generated = normalize_punct_by_context(generated);
-    generated = sanitize_utf8_lossy(generated);
     // Remove U+FFFD replacement characters, mirroring .replace('\ufffd', '').
     for (size_t pos = 0; (pos = generated.find(kReplacementChar, pos)) != std::string::npos;) {
         generated.erase(pos, std::char_traits<char>::length(kReplacementChar));
@@ -512,15 +512,13 @@ void R2T2ASRSession::publish_stream_delta(const std::string & fixed_text, runtim
     // fixed_text contains transcript text only; metadata must never advance
     // this code-point offset. Stable transcript prefixes may still shrink
     // between chunks, so only publish newly committed code points.
-    const size_t length = utf8_codepoint_count(fixed_text);
+    const auto codepoints = engine::text::utf8_to_utf32(fixed_text);
+    const size_t length = codepoints.size();
     if (length <= published_codepoints_) {
         return;
     }
     runtime::Transcript transcript;
-    transcript.text = utf8_slice_from_codepoint(fixed_text, published_codepoints_);
-    if (transcript.text.empty()) {
-        return;
-    }
+    transcript.text = engine::text::utf32_to_utf8(std::u32string_view(codepoints).substr(published_codepoints_));
     transcript.language = language_;
     event.partial_text = std::move(transcript);
     published_codepoints_ = length;
@@ -545,16 +543,7 @@ void R2T2ASRSession::start_stream(const runtime::TaskRequest & request) {
         streaming_request_.audio_input->samples.clear();
     }
     context_ = streaming_request_.text_input.has_value() ? streaming_request_.text_input->text : std::string();
-    force_language_ = streaming_request_.text_input.has_value() ? streaming_request_.text_input->language : std::string();
-    if (const auto value = runtime::find_option(streaming_request_.options, {"language"})) {
-        force_language_ = *value == "Auto" ? std::string() : *value;
-    }
-    if (!force_language_.empty()) {
-        force_language_ = resolve_language(force_language_);
-        if (!language_is_supported(*assets_, force_language_)) {
-            throw std::runtime_error("R2T2 ASR language is not supported by this model: " + force_language_);
-        }
-    }
+    force_language_ = request_language(*assets_, streaming_request_);
     prompt_raw_ = tokenizer_.build_prompt_text(context_, force_language_);
     stream_started_ = true;
     stream_wall_start_ = Clock::now();

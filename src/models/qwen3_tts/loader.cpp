@@ -1,4 +1,5 @@
 #include "engine/models/qwen3_tts/loader.h"
+#include "engine/models/qwen3_tts/conditioning.h"
 
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/io/json.h"
@@ -12,18 +13,6 @@
 
 namespace engine::models::qwen3_tts {
 namespace {
-
-std::vector<std::string> supported_languages(const Qwen3TTSConfig & config) {
-    std::vector<std::string> languages;
-    languages.reserve(config.talker.codec_language_id.size() + 1);
-    languages.push_back("Auto");
-    for (const auto & [language, id] : config.talker.codec_language_id) {
-        (void) id;
-        languages.push_back(language);
-    }
-    std::sort(languages.begin() + 1, languages.end());
-    return languages;
-}
 
 runtime::ModelMetadata metadata(const Qwen3TTSAssets & assets) {
     runtime::ModelMetadata out;
@@ -53,7 +42,7 @@ runtime::CapabilitySet capabilities(const Qwen3TTSAssets & assets) {
         };
         out.supports_style_condition = true;
     }
-    out.languages = supported_languages(assets.config);
+    out.languages = engine::models::qwen3_tts::codec_languages(assets.config.talker.codec_language_id);
     return out;
 }
 
@@ -76,8 +65,10 @@ runtime::ModelCliInterface cli(const Qwen3TTSAssets &) {
         {"seed", "int", "Codec sampling seed; omitted requests choose a random seed.", false, std::nullopt, "0", "4294967295"},
         {"reference_text", "string", "Transcript matching the reference audio for Base voice cloning; required unless x_vector_only_mode=true.", false},
         {"x_vector_only_mode", "bool", "Use only the speaker embedding for Base voice cloning instead of ICL reference codec prompting; default false.", false, "false"},
+        {"text_conditioning_mode", "prefill|incremental", "Base voice cloning with x_vector_only_mode=true: prefill places the whole text in the prompt; incremental places its first token there and feeds the rest one token per generated frame, as Python generate_voice_clone does by default. Default prefill. Rejected for other prompts.", false, "prefill"},
         {"instruct", "string", "Optional natural-language voice or style instruction for VoiceDesign and CustomVoice variants; empty instructions are accepted.", false},
         {"voice_id", "aiden|dylan|eric|ono_anna|ryan|serena|sohee|uncle_fu|vivian", "Named preset speaker from the CustomVoice checkpoint. These are the official checkpoint's presets; available names are determined by the loaded checkpoint. Legacy speaker remains accepted.", false},
+        {"text_normalization", "bool", "Rewrite numbers, dates, money and units of the synthesis text as words with the shared text normalization of the request language. Needs a language with a pack; the text is unchanged when the language is auto or has none (Portuguese). The reference transcript is not touched. Default false.", false, "false"},
         {"text_chunk_size", "int", "Maximum UTF-8 codepoints per long-form text chunk; default 8192.", false, "8192", "1"},
     };
     out.session_options = {
@@ -97,6 +88,7 @@ runtime::ModelCliInterface cli(const Qwen3TTSAssets &) {
         {"qwen3_tts.talker_weight_type", "native|f32|f16|bf16|q8_0", "Talker weight storage type; defaults to weight_type when set, otherwise native.", false},
         {"qwen3_tts.speech_encoder_weight_type", "native|f32|f16|bf16|q8_0", "Reference speech encoder matmul weight storage type; default native.", false, "native"},
         {"qwen3_tts.speech_decoder_weight_type", "native|f32|f16|bf16|q8_0", "Speech decoder matmul weight storage type; default native.", false, "native"},
+        {"qwen3_tts.conv1d_direct", "auto|off|scalar|avx2|avx512", "Speech decoder convolutions through the direct CPU kernels (conv1d_direct) instead of the ggml graphs; default off. auto uses them on a CPU session when the CPU has AVX-512F or AVX2+FMA and keeps the ggml graphs otherwise (other backends, other CPUs); scalar, avx2 and avx512 force one kernel and are rejected on a non-CPU session or a CPU without it. Audio differs from off by float rounding. These convolutions keep F32 weights whatever conv_weight_type says.", false, "off"},
         {"qwen3_tts.conv_weight_type", "native|f32|f16", "Speech tokenizer and speaker-encoder convolution weight storage type; default f32.", false, "f32"},
         {"qwen3_tts.talker_graph_arena_mb", "int", "Talker graph arena size in MiB; default 32.", false, "32", "1"},
         {"qwen3_tts.speech_encoder_graph_arena_mb", "int", "Reference speech encoder graph arena size in MiB; default 32.", false, "32", "1"},

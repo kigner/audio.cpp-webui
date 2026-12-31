@@ -10,7 +10,8 @@
 // does, CPU_REPACK's does not).
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/core/backend.h"
-#include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/core/matmul_weight_store.h"
+#include "engine/framework/modules/weight_binding.h"
 #include "test_assert.h"
 
 #include <ggml-alloc.h>
@@ -86,6 +87,13 @@ void write_gguf(const std::filesystem::path & path) {
         ggml_quantize_chunk(spec.type, values.data(), tensor->data, 0, spec.rows, kCols, nullptr);
         ggml_set_name(tensor, spec.name);
         gguf_add_tensor(gguf.get(), tensor);
+    }
+    for (int rows : {64, 63}) {
+        auto * weight = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, kCols, rows);
+        auto values = random_values(kCols * rows, seed++);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, values.data(), weight->data, 0, rows, kCols, nullptr);
+        ggml_set_name(weight, rows == 64 ? "aligned.weight" : "tail.weight");
+        gguf_add_tensor(gguf.get(), weight);
     }
     require(gguf_write_to_file(gguf.get(), path.string().c_str(), false), "write " + path.string());
 }
@@ -204,6 +212,75 @@ bool backend_takes_strided_input(ggml_backend_t backend, ggml_tensor * weight) {
     return ggml_backend_supports_op(backend, strided_matmul(ctx.get(), weight));
 }
 
+void test_linear_layout(ggml_backend_t backend, const engine::assets::TensorSource & source, bool pack) {
+    namespace binding = engine::modules::binding;
+    using Store = core::BackendWeightStore;
+    const auto cpu = ggml_backend_get_default_buffer_type(backend);
+    Store ordinary(backend, core::BackendType::Cpu, "ordinary", 65536);
+    auto plain = binding::linear_from_source(ordinary, source, "aligned", kNative, 64, kCols, false);
+    Store::MatmulWeights tails;
+    auto tail = binding::linear_from_source(ordinary, source, "tail", kNative, 63, kCols, false,
+                                            tails);
+    ordinary.upload(tails);
+    require(ggml_backend_buffer_get_type(plain.weight.tensor->buffer) == cpu, "default Q8 stays ordinary");
+    require(ggml_backend_buffer_get_type(tail.weight.tensor->buffer) == cpu, "unaligned Q8 stays ordinary");
+
+    for (bool mixed : {false, true}) {
+        Store store(backend, core::BackendType::Cpu, "linear", 65536, nullptr, Store::UploadRetention::Retain);
+        Store::MatmulWeights selected;
+        auto linear = binding::linear_from_source(store, source, "aligned", kNative, 64, kCols, false,
+                                                  selected);
+        ggml_tensor * other = nullptr;
+        if (mixed) other = binding::linear_from_source(store, source, "aligned", kNative, 64, kCols, false).weight.tensor;
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            store.upload(selected);
+            if (mixed) {
+                require(ggml_backend_buffer_get_type(other->buffer) == cpu, "unmarked matrix layout");
+                require_close_outputs(run(backend, other, 2), run(backend, plain.weight.tensor, 2),
+                                      "mixed store ordinary matrix", 0.f);
+            }
+            require(store.uploaded(), "linear upload");
+            require((ggml_backend_buffer_get_type(linear.weight.tensor->buffer) != cpu) == pack, "linear layout");
+            for (int steps : {2, 7})
+                require_close_outputs(run(backend, linear.weight.tensor, steps), run(backend, plain.weight.tensor, steps),
+                                      "Q8 linear", 1e-5f);
+            store.release_buffer();
+            if (mixed) require(!other->data && !other->buffer, "ordinary matrix release");
+            require(!store.uploaded() && !linear.weight.tensor->data && !linear.weight.tensor->extra, "linear release");
+        }
+    }
+    std::cout << "Q8 linear packed=" << pack << '\n';
+}
+
+void test_matmul_store(const engine::assets::TensorSource & source) {
+    using Store = core::MatmulWeightStore;
+    core::ExecutionContext execution({core::BackendType::Cpu, 0, 2});
+    auto * backend = execution.backend();
+    auto * cpu = ggml_backend_get_default_buffer_type(backend);
+    for (auto policy : {Store::Repack::Disabled, Store::Repack::Supported, Store::Repack::Quantized}) {
+        Store store(execution, "mixed", 1024 * 1024, policy);
+        auto plain = store.plain().load_tensor(source, "matmul.weight", kNative, {64, kCols});
+        std::vector<core::TensorValue> matrices;
+        for (const auto & spec : kWeights) {
+            matrices.push_back(store.load_matmul(source, spec.name, {spec.rows, kCols}));
+        }
+        auto second = store.load_matmul(source, "matmul.weight", {64, kCols});
+        store.upload();
+        require(ggml_backend_buffer_get_type(plain.tensor->buffer) == cpu, "lookup stays plain");
+        require(second.tensor->buffer == matrices.front().tensor->buffer, "reuse buffer for matching matrices");
+        for (size_t i = 0; i < matrices.size(); ++i) {
+            const auto & spec = kWeights[i];
+            const bool eligible = policy == Store::Repack::Supported ||
+                (policy == Store::Repack::Quantized && ggml_is_quantized(spec.type));
+            auto * expected = eligible ? probe_extra_buffer_type(backend, spec.type, spec.rows) : nullptr;
+            require(ggml_backend_buffer_get_type(matrices[i].tensor->buffer) == (expected ? expected : cpu),
+                    std::string(spec.name) + " placement");
+        }
+        require_close_outputs(run(backend, second.tensor, 33), run(backend, plain.tensor, 33),
+                              "mixed store output", kWeights[0].tolerance);
+    }
+}
+
 void test_extra_buffers(ggml_backend_t backend, const engine::assets::TensorSource & source) {
     ggml_backend_buffer_type_t cpu = ggml_backend_get_default_buffer_type(backend);
     std::cout << "CPU extra buffer types:";
@@ -282,6 +359,24 @@ int main() {
             core::set_backend_threads(backend, 2);
             try {
                 test_extra_buffers(backend, *source);
+                test_matmul_store(*source);
+                test_linear_layout(backend, *source, false);
+                for (auto impl = ggml_backend_dev_get_impls(ggml_backend_get_device(backend)); impl && *impl; ++impl) {
+                    if (std::string(*impl) != "optimized_v1") continue;
+                    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> optimized(
+                        core::init_backend({core::BackendType::Cpu, 0, 2, *impl}), ggml_backend_free);
+                    core::set_backend_threads(optimized.get(), 2);
+                    const bool vnni = core::cpu_backend_has_feature(backend, "AVX512_VNNI");
+                    test_linear_layout(optimized.get(), *source, vnni && core::cpu_backend_has_feature(backend, "REPACK"));
+                    if (vnni) {
+                        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> avx2(
+                            ggml_backend_dev_init_with_impl(ggml_backend_get_device(backend), *impl, "isa=avx2"),
+                            ggml_backend_free);
+                        require(avx2 != nullptr, "AVX2 override");
+                        core::set_backend_threads(avx2.get(), 2);
+                        test_linear_layout(avx2.get(), *source, false);
+                    }
+                }
             } catch (...) {
                 ggml_backend_free(backend);
                 throw;

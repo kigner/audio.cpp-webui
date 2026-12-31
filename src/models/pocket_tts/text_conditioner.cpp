@@ -5,352 +5,157 @@
 #include "engine/models/pocket_tts/assets.h"
 #include "graph_common.h"
 #include "unicode.h"
+#include "prompt_text.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/text/preparation.h"
+#include "engine/framework/io/text.h"
 #include <algorithm>
 #include <cctype>
 #include <iterator>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
 namespace engine::models::pocket_tts {
 namespace {
 
-struct CodePoint {
-    uint32_t value = 0;
-    size_t length = 0;
+// Combining marks Unicode counts as Alphabetic in the scripts the Phonon checkpoints speak
+// (Unicode 15.1): Devanagari vowel signs end "नमस्ते", Arabic harakat end "مرحباً". The
+// virama, the nukta, Latin accents and the kana voicing marks are not Alphabetic.
+constexpr engine::text::CodepointRange kAlphabeticMarks[] = {
+    {0x0345, 0x0345}, {0x0363, 0x036F}, {0x0610, 0x061A}, {0x064B, 0x0657}, {0x0659, 0x065F},
+    {0x0670, 0x0670}, {0x06D6, 0x06DC}, {0x06E1, 0x06E4}, {0x06E7, 0x06E8}, {0x06ED, 0x06ED},
+    {0x08D4, 0x08DF}, {0x08E3, 0x08E9}, {0x08F0, 0x08FF}, {0x0900, 0x0903}, {0x093A, 0x093B},
+    {0x093E, 0x094C}, {0x094E, 0x094F}, {0x0955, 0x0957}, {0x0962, 0x0963},
 };
 
-// Decodes the UTF-8 sequence starting at `start`. A malformed sequence is returned as a
-// single opaque byte, so callers never read past it and never treat it as a letter.
-CodePoint decode_utf8_at(const std::string & text, size_t start) {
-    const auto lead = static_cast<unsigned char>(text[start]);
-    if (lead < 0x80) {
-        return {lead, 1};
-    }
-    size_t length = 0;
-    uint32_t value = 0;
-    if ((lead & 0xE0) == 0xC0) {
-        length = 2;
-        value = lead & 0x1F;
-    } else if ((lead & 0xF0) == 0xE0) {
-        length = 3;
-        value = lead & 0x0F;
-    } else if ((lead & 0xF8) == 0xF0) {
-        length = 4;
-        value = lead & 0x07;
-    } else {
-        return {0xFFFFFFFFU, 1};
-    }
-    if (start + length > text.size()) {
-        return {0xFFFFFFFFU, 1};
-    }
-    for (size_t i = 1; i < length; ++i) {
-        const auto next = static_cast<unsigned char>(text[start + i]);
-        if ((next & 0xC0) != 0x80) {
-            return {0xFFFFFFFFU, 1};
-        }
-        value = (value << 6) | (next & 0x3F);
-    }
-    return {value, length};
+// The scripts Gradium's full_stop ends with "。": kana, ideographs and halfwidth katakana.
+// The last range is the Supplementary Ideographic Plane, extension B to the compatibility
+// supplement.
+constexpr engine::text::CodepointRange kHalfwidthKatakana{0xFF66, 0xFF9F};
+constexpr engine::text::CodepointRange kIdeographicStopScripts[] = {
+    engine::text::kana,
+    engine::text::cjk_extension_a_block,
+    engine::text::cjk_unified_ideographs_block,
+    engine::text::cjk_compatibility_ideographs_block,
+    kHalfwidthKatakana,
+    {engine::text::cjk_extension_b_block.first, engine::text::cjk_compatibility_ideographs_supplement_block.last},
+};
+
+constexpr char32_t kIdeographicFullStop = U'。';
+
+template <size_t N>
+bool in_ranges(uint32_t value, const engine::text::CodepointRange (&ranges)[N]) {
+    return std::any_of(std::begin(ranges), std::end(ranges), [value](const engine::text::CodepointRange & range) {
+        return range.contains(value);
+    });
 }
 
-std::string encode_utf8(uint32_t value) {
-    std::string out;
-    if (value < 0x80) {
-        out.push_back(static_cast<char>(value));
-    } else if (value < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (value >> 6)));
-        out.push_back(static_cast<char>(0x80 | (value & 0x3F)));
-    } else if (value < 0x10000) {
-        out.push_back(static_cast<char>(0xE0 | (value >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (value & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xF0 | (value >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((value >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (value & 0x3F)));
+// Rust's char::is_alphanumeric(), which Gradium's runtime tests the last character with:
+// letters and numbers of every script, plus the Alphabetic combining marks above.
+bool is_alphanumeric(uint32_t value) {
+    return engine::text::is_unicode_letter(value) || engine::text::is_unicode_number(value) ||
+        in_ranges(value, kAlphabeticMarks);
+}
+
+// Gradium's full_stop: the full stop of the script `value` is written in, "。" after kana and
+// ideographs, the danda after Devanagari, "." otherwise.
+char32_t full_stop(uint32_t value) {
+    if (engine::text::devanagari_block.contains(value)) {
+        return U'।';
+    }
+    if (in_ranges(value, kIdeographicStopScripts)) {
+        return kIdeographicFullStop;
+    }
+    return U'.';
+}
+
+// Gradium Phonon Japanese (space_chars): the checkpoints were trained on text with one space
+// between characters. Runs of ASCII letters and digits stay whole, as does a point or comma
+// between two digits ("2.5", "1,500"), and a text that ends on a character gets a spaced "。".
+std::u32string space_characters(std::u32string_view text) {
+    const auto digit_at = [text](size_t index) { return index < text.size() && engine::text::is_ascii_digit(text[index]); };
+    std::u32string out;
+    bool run = false;
+    char32_t last = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char32_t value = text[i];
+        if (engine::text::is_unicode_whitespace(value)) {
+            run = false;
+            continue;
+        }
+        const bool ascii_alnum = engine::text::is_ascii_alnum(value);
+        const bool inner_point = (value == U'.' || value == U',') && i > 0 && digit_at(i - 1) && digit_at(i + 1);
+        const bool joins = run && (ascii_alnum || inner_point);
+        if (!joins && !out.empty()) {
+            out.push_back(U' ');
+        }
+        out.push_back(value);
+        run = joins || ascii_alnum;
+        last = value;
+    }
+    if (!out.empty() && is_alphanumeric(last)) {
+        out += U' ';
+        out += kIdeographicFullStop;
     }
     return out;
 }
 
-// The reference works on Python str, where "é".isalnum() is true. Testing the last BYTE of
-// a UTF-8 string instead left every sentence ending in an accented letter without its
-// final period ("C'est réglé"). Covers ASCII plus the Latin-1 Supplement and Latin
-// Extended-A/B letters used by every Pocket TTS language; other scripts keep the byte rule.
-bool is_letter_or_digit(uint32_t value) {
-    if (value < 0x80) {
-        return std::isalnum(static_cast<int>(value)) != 0;
+// Gradium Phonon (prepare_text_prompt): a final letter or digit gets the full stop of its
+// script, any other ending is kept. Text spaced one character at a time, as Japanese is,
+// keeps its "。" spaced too.
+void end_after_letter_or_digit(std::u32string & text) {
+    const char32_t last = text.back();
+    if (!is_alphanumeric(last)) {
+        return;
     }
-    return value >= 0x00C0 && value <= 0x024F && value != 0x00D7 && value != 0x00F7;
+    const char32_t stop = full_stop(last);
+    if (stop == kIdeographicFullStop && text.size() > 1 && text[text.size() - 2] == U' ') {
+        text.push_back(U' ');
+    }
+    text.push_back(stop);
 }
 
-// Uppercase of a lowercase Latin letter, or 0 when it has no single-code-point uppercase:
-// the reference capitalizes the first letter with str.upper(), which turns "état" into
-// "État" where a byte-wise toupper() left it lowercase.
-uint32_t latin_uppercase(uint32_t value) {
-    if (value >= 'a' && value <= 'z') {
-        return value - 0x20;
-    }
-    if (value >= 0x00E0 && value <= 0x00FE && value != 0x00F7) {
-        return value - 0x20;
-    }
-    if (value == 0x00FF) {
-        return 0x0178;
-    }
-    if (value == 0x0131) {
-        return 'I';
-    }
-    const bool even_upper = (value >= 0x0100 && value <= 0x012F) || (value >= 0x0132 && value <= 0x0137) ||
-        (value >= 0x014A && value <= 0x0177);
-    if (even_upper && (value & 1U) == 1U) {
-        return value - 1;
-    }
-    const bool odd_upper = (value >= 0x0139 && value <= 0x0148) || (value >= 0x0179 && value <= 0x017E);
-    if (odd_upper && (value & 1U) == 0U) {
-        return value - 1;
-    }
-    return 0;
-}
-
-// str.upper() of a lowercase modern (monotonic) Greek letter as UTF-8, or "" when it has none.
-// ΐ and ΰ have no precomposed capital: Python spells them as three code points.
-std::string greek_uppercase(uint32_t value) {
-    if (value == 0x0390) {
-        return encode_utf8(0x0399) + encode_utf8(0x0308) + encode_utf8(0x0301);
-    }
-    if (value == 0x03B0) {
-        return encode_utf8(0x03A5) + encode_utf8(0x0308) + encode_utf8(0x0301);
-    }
-    if (value == 0x03C2) {
-        return encode_utf8(0x03A3);
-    }
-    if ((value >= 0x03B1 && value <= 0x03C1) || (value >= 0x03C3 && value <= 0x03CB)) {
-        return encode_utf8(value - 0x20);
-    }
-    if (value == 0x03AC) {
-        return encode_utf8(0x0386);
-    }
-    if (value >= 0x03AD && value <= 0x03AF) {
-        return encode_utf8(value - 0x25);
-    }
-    if (value == 0x03CC) {
-        return encode_utf8(0x038C);
-    }
-    if (value == 0x03CD || value == 0x03CE) {
-        return encode_utf8(value - 0x3F);
-    }
-    return {};
-}
-
-std::string strip_ascii_whitespace(std::string text) {
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-        text.erase(text.begin());
-    }
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-        text.pop_back();
-    }
-    return text;
-}
-
-// The characters Python's str.split() separates on (str.isspace()), so the collapse below also
-// folds the no-break spaces French text puts before ":" and inside guillemets.
-bool is_python_whitespace(uint32_t value) {
-    return (value >= 0x09 && value <= 0x0D) || (value >= 0x1C && value <= 0x20) || value == 0x85 ||
-        value == 0xA0 || value == 0x1680 || (value >= 0x2000 && value <= 0x200A) || value == 0x2028 ||
-        value == 0x2029 || value == 0x202F || value == 0x205F || value == 0x3000;
-}
-
-// The reference's replace_characters step (pocket_tts prepare_text_prompt):
-//     text = " ".join(text.translate(str.maketrans(replace_characters)).split())
-//     text = re.sub(r"([.!?…])\s*[,;:]", r"\1", text)
-// Each character is replaced once, in a single pass. Deleted quotes leave '"Hi?", she said' as
-// 'Hi?, she said', which reads as a sentence end followed by a stray comma; the second step keeps
-// only the sentence mark.
-std::string translate_replace_characters(
+std::u32string prepare_unpadded_prompt(
+    const PocketTTSModelConfig & config,
     const std::string & text,
-    const std::vector<std::pair<std::string, std::string>> & replace_characters) {
-    std::string translated;
-    translated.reserve(text.size());
-    for (size_t pos = 0; pos < text.size();) {
-        const size_t length = decode_utf8_at(text, pos).length;
-        const std::string character = text.substr(pos, length);
-        const auto replacement = std::find_if(
-            replace_characters.begin(), replace_characters.end(), [&](const auto & entry) {
-                return entry.first == character;
-            });
-        translated += replacement == replace_characters.end() ? character : replacement->second;
-        pos += length;
+    PromptPunctuation punctuation) {
+    namespace prep = engine::text::normalization;
+    // Gradium Phonon (prepare_text_prompt, split_whitespace().join(" ")): every whitespace run,
+    // line breaks included, becomes one space, and both edges are trimmed.
+    const std::string input = punctuation == PromptPunctuation::LetterOrDigit
+        ? prep::prepare_text(text, {prep::UnicodeForm::Preserve, prep::Whitespace::Collapse})
+        : text;
+    auto prepared = prompt_text::prepare_prompt(input, config.replace_characters, config.remove_semicolons);
+    if (config.space_characters) {
+        prepared = space_characters(prepared);
     }
-
-    std::string collapsed;
-    collapsed.reserve(translated.size());
-    bool pending_space = false;
-    for (size_t pos = 0; pos < translated.size();) {
-        const CodePoint code_point = decode_utf8_at(translated, pos);
-        if (is_python_whitespace(code_point.value)) {
-            pending_space = !collapsed.empty();
+    if (prepared.empty()) {
+        throw std::runtime_error("PocketTTS text prompt cannot be empty");
+    }
+    if (config.capitalize_first_letter) {
+        prompt_text::capitalize(prepared, punctuation == PromptPunctuation::PocketTTS);
+    }
+    if (config.append_terminal_punctuation) {
+        if (punctuation == PromptPunctuation::PocketTTS) {
+            prompt_text::ensure_terminal_punctuation(prepared);
         } else {
-            if (pending_space) {
-                collapsed.push_back(' ');
-                pending_space = false;
-            }
-            collapsed.append(translated, pos, code_point.length);
-        }
-        pos += code_point.length;
-    }
-
-    std::string out;
-    out.reserve(collapsed.size());
-    for (size_t pos = 0; pos < collapsed.size();) {
-        const CodePoint code_point = decode_utf8_at(collapsed, pos);
-        out.append(collapsed, pos, code_point.length);
-        pos += code_point.length;
-        const uint32_t mark = code_point.value;
-        if (mark == '.' || mark == '!' || mark == '?' || mark == 0x2026) {
-            size_t next = pos;
-            while (next < collapsed.size() && collapsed[next] == ' ') {
-                ++next;
-            }
-            if (next < collapsed.size() &&
-                (collapsed[next] == ',' || collapsed[next] == ';' || collapsed[next] == ':')) {
-                pos = next + 1;
-            }
+            end_after_letter_or_digit(prepared);
         }
     }
-    return out;
-}
-
-// Gradium Phonon: a final letter or digit gets a period, any other ending is kept.
-void end_after_letter_or_digit(std::string & text) {
-    size_t last_start = text.size() - 1;
-    while (last_start > 0 && (static_cast<unsigned char>(text[last_start]) & 0xC0) == 0x80) {
-        --last_start;
-    }
-    const CodePoint last = decode_utf8_at(text, last_start);
-    if (last_start + last.length == text.size() && is_letter_or_digit(last.value)) {
-        text.push_back('.');
-    }
-}
-
-// The reference's _ensure_terminal_punctuation, as PocketTTS Small does it: past any closing
-// quotes or brackets, a sentence mark is kept, a trailing ",;:-" or dash becomes a period, and
-// anything else gets a period after the closers.
-void end_like_pocket_tts(std::string & text) {
-    size_t core_end = text.size();
-    uint32_t terminal = 0;
-    while (core_end > 0) {
-        size_t start = core_end - 1;
-        while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
-            --start;
-        }
-        terminal = decode_utf8_at(text, start).value;
-        if (terminal != '"' && terminal != '\'' && terminal != ')' && terminal != ']' && terminal != 0x201D &&
-            terminal != 0x2019 && terminal != 0x00BB && terminal != ' ') {
-            break;
-        }
-        core_end = start;
-    }
-    if (core_end > 0 && terminal != '.' && terminal != '!' && terminal != '?' && terminal != 0x2026) {
-        size_t weak_end = core_end;
-        while (weak_end > 0) {
-            size_t start = weak_end - 1;
-            while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
-                --start;
-            }
-            const uint32_t value = decode_utf8_at(text, start).value;
-            if (value != ',' && value != ';' && value != ':' && value != '-' && value != 0x2013 && value != 0x2014 &&
-                value != ' ') {
-                break;
-            }
-            weak_end = start;
-        }
-        if (weak_end < core_end) {
-            text = text.substr(0, weak_end) + "." + strip_ascii_whitespace(text.substr(core_end));
-        } else {
-            text.push_back('.');
-        }
-    }
+    return prepared;
 }
 
 }  // namespace
 
 std::string prepare_prompt_text(
     const PocketTTSModelConfig & config,
-    std::string text,
-    PromptPunctuation punctuation) {
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-        text.erase(text.begin());
-    }
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-        text.pop_back();
-    }
-    if (!config.replace_characters.empty()) {
-        text = translate_replace_characters(text, config.replace_characters);
-    }
-    if (text.empty()) {
-        throw std::runtime_error("PocketTTS text prompt cannot be empty");
-    }
-
-    for (char & ch : text) {
-        if (ch == '\n' || ch == '\r') {
-            ch = ' ';
-        }
-    }
-    for (size_t i = 1; i < text.size();) {
-        if (text[i] == ' ' && text[i - 1] == ' ') {
-            text.erase(text.begin() + static_cast<ptrdiff_t>(i));
-        } else {
-            ++i;
-        }
-    }
-    if (config.remove_semicolons) {
-        std::replace(text.begin(), text.end(), ';', ',');
-    }
-    if (config.capitalize_first_letter) {
-        // pocket-tts skips any opening quotes or brackets first ('"hello," she said').
-        size_t start = 0;
-        CodePoint first = decode_utf8_at(text, start);
-        while (punctuation == PromptPunctuation::PocketTTS && start + first.length < text.size() &&
-               (first.value == '"' || first.value == '\'' || first.value == 0x201C || first.value == 0x2018 ||
-                first.value == '(' || first.value == '[' || first.value == 0x00AB)) {
-            start += first.length;
-            first = decode_utf8_at(text, start);
-        }
-        if (const uint32_t upper = latin_uppercase(first.value); upper != 0) {
-            text.replace(start, first.length, encode_utf8(upper));
-        } else if (const std::string greek = greek_uppercase(first.value); !greek.empty()) {
-            text.replace(start, first.length, greek);
-        }
-    }
-    if (config.append_terminal_punctuation) {
-        if (punctuation == PromptPunctuation::PocketTTS) {
-            end_like_pocket_tts(text);
-        } else {
-            end_after_letter_or_digit(text);
-        }
-    }
-    if (config.pad_with_spaces_for_short_inputs) {
-        int words = 0;
-        bool in_word = false;
-        for (const char ch : text) {
-            if (std::isspace(static_cast<unsigned char>(ch))) {
-                if (in_word) {
-                    ++words;
-                    in_word = false;
-                }
-            } else {
-                in_word = true;
-            }
-        }
-        if (in_word) {
-            ++words;
-        }
-        if (words < 5) {
-            text = "        " + text;
-        }
-    }
-    return text;
+    const std::string & text,
+    PromptPunctuation punctuation,
+    bool * short_prompt) {
+    const auto prepared = prepare_unpadded_prompt(config, text, punctuation);
+    return prompt_text::finish_prompt(prepared, config.pad_with_spaces_for_short_inputs, short_prompt);
 }
 
 namespace {
@@ -395,6 +200,28 @@ std::unordered_set<int32_t> boundary_token_ids(
     return out;
 }
 
+// The sentence marks Gradium's runtime splits on besides ".!...?": "。！？" in Japanese and
+// Chinese, the danda in Hindi and the question mark in Arabic. A token ends a sentence when its
+// piece, without the word marker, is one of them; a tokenizer without such a piece has none.
+std::unordered_set<int32_t> script_sentence_end_ids(const std::vector<tokenizers::SentencePiecePiece> & pieces) {
+    static const std::string kMarks[] = {"。", "！", "？", "।", "؟"};
+    static const std::string kWordMarker = "▁";
+    std::unordered_set<int32_t> out;
+    for (const auto & piece : pieces) {
+        if (piece.type != tokenizers::SentencePieceType::Normal && piece.type != tokenizers::SentencePieceType::UserDefined) {
+            continue;
+        }
+        std::string_view value = piece.text;
+        while (value.substr(0, kWordMarker.size()) == kWordMarker) {
+            value.remove_prefix(kWordMarker.size());
+        }
+        if (std::find(std::begin(kMarks), std::end(kMarks), value) != std::end(kMarks)) {
+            out.insert(piece.id);
+        }
+    }
+    return out;
+}
+
 std::string decode_range(
     const std::vector<tokenizers::SentencePiecePiece> & pieces,
     const std::vector<int32_t> & tokens,
@@ -435,56 +262,35 @@ bool is_inner_punctuation(
     const std::vector<tokenizers::SentencePiecePiece> & pieces,
     const std::vector<int32_t> & tokens,
     size_t segment_start) {
-    const std::string around = decode_range(pieces, tokens, segment_start - 1, segment_start + 1);
-    if (!around.empty()) {
-        const size_t second = decode_utf8_at(around, 0).length;
-        if (second < around.size() && is_alnum(decode_utf8_at(around, second).value)) {
-            return true;
-        }
+    const auto around = text::utf8_to_utf32(decode_range(pieces, tokens, segment_start - 1, segment_start + 1));
+    if (around.size() > 1 && is_alnum(around[1])) {
+        return true;
     }
     // The first word of the window may be cut, unless the window starts the text.
     const size_t window_start = segment_start >= 6 ? segment_start - 6 : 0;
-    const std::string window = decode_range(pieces, tokens, window_start, segment_start);
-    std::vector<std::string> words(1);
-    for (size_t pos = 0; pos < window.size();) {
-        const CodePoint code_point = decode_utf8_at(window, pos);
-        if (!is_python_whitespace(code_point.value)) {
-            words.back().append(window, pos, code_point.length);
-        } else if (!words.back().empty()) {
-            words.emplace_back();
-        }
-        pos += code_point.length;
+    const auto window = text::utf8_to_utf32(decode_range(pieces, tokens, window_start, segment_start));
+    std::vector<std::u32string> words(1);
+    for (const auto character : window) {
+        if (!text::is_extended_whitespace(character)) words.back().push_back(character);
+        else if (!words.back().empty()) words.emplace_back();
     }
-    if (words.back().empty()) {
-        words.pop_back();
-    }
-    static const char * const kTitles[] = {"Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Rev.", "vs.", "e.g.", "i.e."};
+    if (words.back().empty()) words.pop_back();
+    static constexpr std::u32string_view titles[] = {U"Mr.", U"Mrs.", U"Ms.", U"Dr.", U"Prof.", U"Rev.", U"vs.", U"e.g.", U"i.e."};
     return !words.empty() && (words.size() > 1 || window_start == 0) &&
-        std::find(std::begin(kTitles), std::end(kTitles), words.back()) != std::end(kTitles);
+        std::find(std::begin(titles), std::end(titles), std::u32string_view(words.back())) != std::end(titles);
 }
 
 // The reference's _ENDS_WITH_DECIMAL_NUMBER, r"\d[.,]\d+\W*$": text that ends on a decimal
 // number, as in "... a fee of $822.95,", "... is 3.14." or "... de 822,95 €,". `\d` is an
 // ASCII digit here.
 bool ends_with_decimal_number(const std::string & text) {
-    size_t end = text.size();
-    while (end > 0) {
-        size_t start = end - 1;
-        while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
-            --start;
-        }
-        const uint32_t value = decode_utf8_at(text, start).value;
-        if (value == '_' || is_alnum(value)) {
-            break;
-        }
-        end = start;
-    }
+    const auto characters = text::utf8_to_utf32(text);
+    size_t end = characters.size();
+    while (end > 0 && characters[end - 1] != U'_' && !is_alnum(characters[end - 1])) --end;
     size_t digits = end;
-    while (digits > 0 && std::isdigit(static_cast<unsigned char>(text[digits - 1])) != 0) {
-        --digits;
-    }
-    return digits < end && digits >= 2 && (text[digits - 1] == '.' || text[digits - 1] == ',') &&
-        std::isdigit(static_cast<unsigned char>(text[digits - 2])) != 0;
+    while (digits > 0 && text::is_ascii_digit(characters[digits - 1])) --digits;
+    return digits < end && digits >= 2 && (characters[digits - 1] == U'.' || characters[digits - 1] == U',') &&
+        text::is_ascii_digit(characters[digits - 2]);
 }
 
 bool is_closer(uint32_t value) {
@@ -511,15 +317,12 @@ size_t skip_closers(
         }
         bool closers_only = true;
         bool partial = false;
-        for (size_t pos = punctuation.size(); pos < window.size();) {
-            const CodePoint code_point = decode_utf8_at(window, pos);
-            if (code_point.value == 0xFFFD) {
-                partial = true;
-            } else if (!is_closer(code_point.value)) {
+        for (const auto character : text::utf8_to_utf32(std::string_view(window).substr(punctuation.size()))) {
+            if (character == 0xFFFD) partial = true;
+            else if (!is_closer(character)) {
                 closers_only = false;
                 break;
             }
-            pos += code_point.length;
         }
         if (!closers_only) {
             break;
@@ -601,7 +404,7 @@ TextConditioningResult TextConditioner::prepare(
     const std::string & text) const {
     TextConditioningResult result;
     const double prepare_ms = engine::debug::measure_ms([&]() {
-        result.prepared_text = prepare_prompt_text(manifest.model_config, text, prompt_punctuation(manifest));
+        result.prepared_text = prepare_prompt_text(manifest.model_config, text, prompt_punctuation(manifest), &result.short_prompt);
         if (manifest.tokenizer_pieces.empty()) {
             throw std::runtime_error("PocketTTS tokenizer pieces are not loaded");
         }
@@ -617,7 +420,8 @@ std::string TextConditioner::apply_replace_characters(
     const models::pocket_tts::PocketTTSAssets & manifest,
     const std::string & text) const {
     const auto & replace_characters = manifest.model_config.replace_characters;
-    return replace_characters.empty() ? text : translate_replace_characters(text, replace_characters);
+    if (replace_characters.empty()) return text;
+    return text::utf32_to_utf8(prompt_text::prepare_prompt(text, replace_characters, false));
 }
 
 std::vector<std::string> TextConditioner::split_into_sentence_chunks(
@@ -631,10 +435,8 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
         throw std::runtime_error("PocketTTS max_tokens must be positive");
     }
     const auto & pieces = manifest.tokenizer_pieces;
-    // Same normalization as the prompt the model will see, then stripped: the reference drops
-    // the short-input padding here and adds it back chunk by chunk in prepare().
-    const std::string prepared =
-        strip_ascii_whitespace(prepare_prompt_text(manifest.model_config, text, prompt_punctuation(manifest)));
+    const auto prepared = text::utf32_to_utf8(prepare_unpadded_prompt(
+        manifest.model_config, text, prompt_punctuation(manifest)));
     // PocketTTS follows the reference chunker. Gradium Phonon keeps the older rules: only a
     // period between two digits stays inside a sentence.
     const bool pocket_tts = prompt_punctuation(manifest) == PromptPunctuation::PocketTTS;
@@ -642,10 +444,15 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
     const InnerPunctuation sentence_inner = pocket_tts ? InnerPunctuation::PocketTTS : InnerPunctuation::DecimalPeriod;
     const InnerPunctuation clause_inner = pocket_tts ? InnerPunctuation::PocketTTS : InnerPunctuation::None;
     const std::vector<int32_t> tokens = tokenizers::tokenize_sentencepiece(pieces, prepared);
+    std::unordered_set<int32_t> sentence_ends = boundary_token_ids(pieces, ".!...?");
+    if (!pocket_tts) {
+        const std::unordered_set<int32_t> script_ends = script_sentence_end_ids(pieces);
+        sentence_ends.insert(script_ends.begin(), script_ends.end());
+    }
     const std::vector<TextSegment> sentences = segments_from_boundaries(
         pieces,
         tokens,
-        find_boundary_indices(tokens, boundary_token_ids(pieces, ".!...?"), pieces, sentence_inner, closers_stay));
+        find_boundary_indices(tokens, sentence_ends, pieces, sentence_inner, closers_stay));
 
     // A sentence longer than the budget is split again on commas, semicolons and colons,
     // which keeps the model from skipping words at the end of an overlong chunk.
@@ -657,7 +464,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
             continue;
         }
         const std::vector<int32_t> sub_tokens =
-            tokenizers::tokenize_sentencepiece(pieces, strip_ascii_whitespace(sentence.text));
+            tokenizers::tokenize_sentencepiece(pieces, io::trim_ascii_whitespace(sentence.text));
         std::vector<TextSegment> parts = segments_from_boundaries(
             pieces,
             sub_tokens,
@@ -683,7 +490,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
             while (!previous.empty() && std::isspace(static_cast<unsigned char>(previous.back()))) {
                 previous.pop_back();
             }
-            previous += " " + strip_ascii_whitespace(segment.text);
+            previous += " " + io::trim_ascii_whitespace(segment.text);
             glued.back().token_count += segment.token_count;
         }
         refined = std::move(glued);
@@ -699,7 +506,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
             continue;
         }
         if (current_tokens + segment.token_count > max_tokens) {
-            chunks.push_back(strip_ascii_whitespace(current));
+            chunks.push_back(io::trim_ascii_whitespace(current));
             current = segment.text;
             current_tokens = segment.token_count;
         } else {
@@ -708,7 +515,7 @@ std::vector<std::string> TextConditioner::split_into_sentence_chunks(
         }
     }
     if (!current.empty()) {
-        chunks.push_back(strip_ascii_whitespace(current));
+        chunks.push_back(io::trim_ascii_whitespace(current));
     }
     return chunks;
 }

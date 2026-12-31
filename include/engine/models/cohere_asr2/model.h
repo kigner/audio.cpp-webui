@@ -1,0 +1,166 @@
+#pragma once
+
+#include "engine/framework/decoders/hotword_decoder.h"
+#include "engine/framework/assets/resource_bundle.h"
+#include "engine/framework/audio/nemo_mel_frontend.h"
+#include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/core/prepared_graph.h"
+#include "engine/framework/modules/conformer_modules.h"
+#include "engine/framework/modules/feed_forward_modules.h"
+#include "engine/framework/runtime/cache_slots.h"
+#include "engine/framework/runtime/model.h"
+#include "engine/framework/tokenizers/hf_tokenizer_json.h"
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <tuple>
+#include <functional>
+
+namespace engine::models::cohere_asr2 {
+
+struct Config {
+    int64_t encoder_width = 0, encoder_layers = 0, encoder_heads = 0, encoder_ffn = 0;
+    int64_t decoder_width = 0, decoder_layers = 0, decoder_heads = 0, decoder_kv_heads = 0, decoder_ffn = 0;
+    int64_t head_dim = 0, vocab_size = 0, conv_kernel = 0, context_length = 0;
+    float eps = 0, encoder_theta = 0, decoder_theta = 0;
+    int32_t eos = 0;
+    int64_t timestamp_layer = 0, alignment_vocab_size = 0, boundary_layer = 0, boundary_width = 0, boundary_kernel = 0;
+    std::vector<int64_t> boundary_dilations;
+};
+
+inline constexpr auto kHotwords = [] {
+    decoders::HotwordConfig config;
+    config.default_score = 3;
+    config.max_score = 10;
+    config.max_terms = 512;
+    config.max_input_bytes = 65536;
+    config.skip_disabled_input = true;
+    config.spoken_aliases = false;
+    config.min_start_chars = 2;
+    config.continuation_multiplier = 2;
+    return config;
+}();
+
+struct Assets {
+    assets::ResourceBundle resources;
+    std::shared_ptr<const assets::TensorSource> source;
+    Config config;
+    std::shared_ptr<tokenizers::HuggingFaceTokenizerJson> tokenizer;
+    std::shared_ptr<const audio::NemoMelFrontend> frontend;
+    std::optional<decoders::HotwordDecoder> hotwords;
+    std::vector<int32_t> prompt(const std::string & language, const std::string & transcript_mode) const;
+};
+
+struct AttentionWeights {
+    modules::LinearWeights q, k, v, out;
+    modules::NormWeights q_norm, k_norm;
+};
+struct EncoderLayer {
+    modules::NormWeights ffn1_norm, attention_norm, conv_norm, ffn2_norm;
+    modules::GatedFeedForwardWeights ffn1, ffn2;
+    AttentionWeights attention;
+    modules::ConformerConvModuleWeights conv;
+};
+struct DecoderLayer {
+    modules::NormWeights self_norm, cross_norm, ffn_norm;
+    AttentionWeights self, cross;
+    modules::GatedFeedForwardWeights ffn;
+};
+struct Weights {
+    std::unique_ptr<core::BackendWeightStore> store;
+    modules::DepthwiseConvSubsamplingWeights subsampling;
+    std::vector<EncoderLayer> encoder;
+    std::vector<DecoderLayer> decoder;
+    modules::NormWeights encoder_norm, decoder_norm;
+    modules::LinearWeights bridge;
+    core::TensorValue embedding;
+};
+
+struct AlignmentBlock {
+    modules::NormWeights norm;
+    modules::Conv1dWeights conv, pointwise;
+};
+struct AlignmentWeights {
+    std::unique_ptr<core::BackendWeightStore> store;
+    modules::LinearWeights ctc, encoder_projection;
+    core::TensorValue subframes;
+    modules::Conv1dWeights mel_projection, classifier;
+    std::vector<AlignmentBlock> blocks;
+};
+struct AlignmentLogits {
+    int64_t mel_frames = 0;
+    std::vector<float> ctc, boundaries;
+};
+
+struct AlignedWords {
+    // Spans are in 16 kHz samples; the session converts to the source clock.
+    std::vector<runtime::WordTimestamp> words;
+    std::vector<std::string> unaligned;
+    std::string error;
+};
+
+class AlignmentProcessor {
+public:
+    // threads bounds the host threads used to normalize the CTC logits (the session's configured thread count).
+    explicit AlignmentProcessor(const Assets & assets, int threads = 1);
+    ~AlignmentProcessor();
+    AlignedWords align(const std::string & text, const std::string & language,
+        const std::vector<AlignmentLogits> & chunks);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+std::unique_ptr<AlignmentWeights> load_alignment_weights(const Assets & assets, core::ExecutionContext & execution);
+std::pair<core::TensorValue, core::TensorValue> build_alignment_head(core::ModuleBuildContext & ctx,
+    const Config & config, const AlignmentWeights & weights, const core::TensorValue & timestamp_states,
+    const core::TensorValue & boundary_states, const core::TensorValue & features,
+    const core::TensorValue & mask, const core::TensorValue & inverse_count);
+
+std::shared_ptr<const Assets> load_assets(const std::filesystem::path & path);
+std::unique_ptr<Weights> load_weights(const Assets & assets, core::ExecutionContext & execution);
+
+class Pipeline {
+public:
+    Pipeline(const Assets & assets, const Weights & weights, core::ExecutionContext & execution);
+    ~Pipeline();
+    std::vector<int32_t> transcribe(const std::vector<float> & samples,
+        const std::vector<int32_t> & prompt, int64_t max_tokens, AlignmentLogits * alignment = nullptr,
+        int64_t num_beams = 1, float length_penalty = 1.0f, const decoders::HotwordBias * hotwords = nullptr);
+    struct BatchItem {
+        std::vector<float> samples;
+        std::vector<int32_t> prompt;
+        int64_t max_tokens = 512;
+        float length_penalty = 1.0f;
+        bool timestamps = false; // Transcription only; explicit alignment always returns logits.
+        std::shared_ptr<const decoders::HotwordBias> hotwords;
+    };
+    // All rows share a beam count; prompts, valid audio lengths and token limits are independent.
+    void transcribe_batch(const std::vector<BatchItem> & items, int64_t num_beams,
+        const std::function<void(size_t, std::vector<int32_t>, AlignmentLogits)> & on_result);
+    std::vector<AlignmentLogits> alignment_batch(const std::vector<BatchItem> & items);
+    AlignmentLogits alignment_logits(const std::vector<float> & samples);
+    // Scores an explicit decoder sequence in one graph, without autoregressive sampling.
+    std::vector<float> evaluate(const std::vector<float> & samples, const std::vector<int32_t> & decoder_tokens);
+    std::vector<float> evaluate(const std::vector<float> & samples,
+        const std::vector<std::vector<int32_t>> & decoder_tokens, const std::vector<int32_t> & final_parents);
+private:
+    struct Graphs;
+    Graphs & encode(const std::vector<float> & samples, int64_t decoder_steps, bool alignment = false,
+        int64_t num_beams = 1, int64_t cache_steps = 0);
+    Graphs & encode_batch(const std::vector<BatchItem> & items, int64_t num_beams, int64_t capacity, bool decode);
+    std::vector<AlignmentLogits> read_batch_alignment(Graphs & graph, const std::vector<BatchItem> & items, bool decode);
+    std::vector<int32_t> beam_transcribe(const std::vector<float> & samples, const std::vector<int32_t> & prompt,
+        int64_t max_tokens, int64_t num_beams, float length_penalty, AlignmentLogits * alignment,
+        const decoders::HotwordBias * hotwords);
+    const Assets & assets_;
+    const Weights & weights_;
+    core::ExecutionContext & execution_;
+    std::unique_ptr<AlignmentWeights> alignment_weights_;
+    runtime::CacheSlots<std::tuple<int64_t, int64_t, bool, int64_t, int64_t>, std::unique_ptr<Graphs>> graphs_;
+    runtime::CacheSlots<std::tuple<int64_t, int64_t, int64_t, bool, bool, int64_t>, std::unique_ptr<Graphs>> batch_graphs_;
+};
+
+std::shared_ptr<runtime::IVoiceModelLoader> make_cohere_asr2_loader();
+
+}  // namespace engine::models::cohere_asr2

@@ -2,6 +2,8 @@
 #include "engine/framework/moe_engine/moe_prepared_graph.h"
 #include "moe_engine_internal.h"
 #include "engine/framework/core/backend.h"
+#include "engine/framework/core/matmul_weight_store.h"
+#include "engine/framework/debug/trace.h"
 
 #include <algorithm>
 #include <mutex>
@@ -9,6 +11,32 @@
 #include <tuple>
 
 namespace engine::moe {
+
+core::BackendWeightStore & select_expert_weight_store(
+    core::MatmulWeightStore & stores, const assets::TensorSource & source, const EngineConfig & config,
+    bool repack, const std::vector<LayerSpec> & layers, int64_t prefill_rows) {
+    auto & plain = stores.plain();
+    if (!repack || config.residency != Residency::Resident) return plain;
+
+    for (auto * candidate : stores.buffer_types()) {
+        const auto supports = [&](const LayerSpec & layer) {
+            for (const auto & bank : layer.bindings.experts) {
+                const auto storage = plain.backend_safe_loaded_storage_type(source, bank.name, bank.storage);
+                const auto type = assets::ggml_type_for_tensor_storage(storage);
+                for (const auto rows : {int64_t{1}, prefill_rows}) {
+                    if (!core::buffer_type_supports_matmul_id_weight(stores.backend(), candidate, type,
+                            bank.shape.at(2), bank.shape.at(1), bank.shape.at(0), layer.math.routing.selected, rows)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        if (std::all_of(layers.begin(), layers.end(), supports)) return stores.store_for(candidate);
+    }
+    return plain;
+}
+
 class MoeEngine::Impl {
 public:
     struct Layer {
@@ -43,6 +71,8 @@ public:
     std::unique_ptr<core::ExecutionContext> cpu;
     std::unique_ptr<core::BackendWeightStore> cpu_weights;
     std::unique_ptr<detail::ExpertStorage> storage;
+    // Views of resident CPU banks (moe_cpu_expert_mmap); freed with the layers' weights, before the backend.
+    std::unique_ptr<detail::MappedBanks> mapped;
     std::vector<Layer> layers;
     std::vector<std::weak_ptr<Program>> programs;
     std::vector<std::unique_ptr<Call>> calls;
@@ -56,6 +86,11 @@ public:
           policy(prepare_policy(config.policies)), label(std::move(name)), metadata_bytes(bytes) {
         if (config.cache_slots <= 0 || config.read_threads < 1 || config.read_threads > 64)
             throw std::invalid_argument("invalid MoE cache capacity or read threads");
+        if (config.host_cache_slots < 0 || (config.host_cache_slots &&
+            (config.residency != Residency::Staged || config.pin_host_weights || config.host_cache_slots < config.cache_slots)))
+            throw std::invalid_argument("MoE host cache requires staged, unpinned experts and at least as many slots as the backend cache");
+        if (config.pread_experts && config.residency != Residency::Staged)
+            throw std::invalid_argument("MoE pread requires staged experts");
         if (policy.active_placement && config.residency != Residency::Staged)
             throw std::invalid_argument("active MoE placement requires staged expert storage");
         if (config.policies.eviction.name != "default" && config.residency != Residency::Staged)
@@ -71,7 +106,8 @@ public:
         }
         if (config.residency == Residency::Staged)
             storage = std::make_unique<detail::ExpertStorage>(source.source_path(), config.pin_host_weights,
-                static_cast<size_t>(config.read_threads), execution.backend(), policy.eviction);
+                static_cast<size_t>(config.read_threads), execution.backend(), policy.eviction,
+                config.host_cache_slots, config.pread_experts);
     }
     core::ExecutionContext * cpu_context() {
         return cpu ? cpu.get() : (core::is_host_backend(execution.backend()) ? &execution : nullptr);
@@ -158,13 +194,30 @@ LayerId MoeEngine::register_layer(LayerBindings bindings, LayerMath math) {
         layer.cache_group = s.storage->add_group(names, layer.backend, s.config.cache_slots);
         for (size_t i = 0; i < names.size(); ++i) tensors.push_back(s.storage->tensor(layer.cache_group, i).tensor);
     } else {
-        auto * store = &s.primary;
-        if (cpu && s.cpu) {
-            if (!s.cpu_weights) s.cpu_weights = std::make_unique<core::BackendWeightStore>(s.cpu->backend(), core::BackendType::Cpu, s.label, s.metadata_bytes);
-            store = s.cpu_weights.get();
+        // A CPU layer's native banks can be read straight from the GGUF's mapping. Any bank the file does not hold as
+        // bound (another file format, another type or shape) falls back to the copy below, bank by bank.
+        if (cpu && s.config.map_cpu_experts && !s.mapped) {
+            try { s.mapped = std::make_unique<detail::MappedBanks>(s.source.source_path()); }
+            catch (const std::exception &) { s.mapped.reset(); }
         }
-        for (const auto & binding : layer.bindings.experts)
-            tensors.push_back(store->load_tensor(s.source, binding.name, binding.storage, binding.shape).tensor);
+        for (const auto & binding : layer.bindings.experts) {
+            ggml_tensor * view = nullptr;
+            // Only a bank the source serves as the file's own bytes: an adapter's replacement or merged weights, or any
+            // other change between file and source, must reach the engine through the copy below.
+            if (cpu && s.mapped && binding.storage == assets::TensorStorageType::Native) {
+                if (const auto file_name = s.source.file_tensor_name(binding.name)) view = s.mapped->view(*file_name, binding.shape);
+            }
+            if (!view) {
+                auto * store = &s.primary;
+                if (cpu && s.cpu) {
+                    if (!s.cpu_weights) s.cpu_weights = std::make_unique<core::BackendWeightStore>(s.cpu->backend(), core::BackendType::Cpu, s.label, s.metadata_bytes);
+                    store = s.cpu_weights.get();
+                }
+                tensors.push_back(store->load_tensor(s.source, binding.name, binding.storage, binding.shape).tensor);
+            } else {
+                tensors.push_back(view);
+            }
+        }
     }
     for (size_t i = 0; i < tensors.size(); ++i) {
         ggml_tensor ** target = nullptr;
@@ -189,12 +242,12 @@ void MoeEngine::finalize_weights() {
     for (auto ordinal : impl_->config.cpu_layers)
         if (ordinal >= impl_->layers.size()) throw std::invalid_argument("MoE CPU layer ordinal was not registered");
     if (impl_->cpu_weights) impl_->cpu_weights->upload();
+    if (impl_->mapped) debug::timing_log_scalar(impl_->label + ".mapped_cpu_experts_mb", double(impl_->mapped->viewed_bytes()) / (1024 * 1024));
     impl_->finalized = true;
 }
 ExpertStatistics MoeEngine::statistics() const noexcept {
     if (!impl_->storage) return {};
-    const auto s = impl_->storage->statistics();
-    return {s.bytes_read, s.expert_loads, s.cache_hits, s.buffer_bytes, s.host_buffer_bytes, s.read_ms, s.upload_ms, s.stage_ms};
+    return impl_->storage->statistics();
 }
 void MoeEngine::begin_generation(bool invalidate_weights) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -247,6 +300,7 @@ CallId MoeEngine::add_call(LayerId id, CallShape shape, std::shared_ptr<core::Gr
         config.experts = layer.math.routing.experts;
         config.cache_slots = s.storage ? s.config.cache_slots : layer.math.routing.experts;
         config.scatter_index_type = shape.scatter_index_type;
+        config.overlap_prefill = s.config.overlap_prefill && s.execution.backend_type() == core::BackendType::Cuda;
         int64_t maximum = std::max(shape.minimum_rows, std::min(shape.tokens, shape.maximum_rows));
         int64_t bucket = 1; while (bucket < maximum) bucket *= 2;
         for (int64_t count = shape.minimum_rows; count <= bucket; count *= 2) config.rows_per_expert.push_back(count);

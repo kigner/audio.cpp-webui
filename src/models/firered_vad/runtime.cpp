@@ -34,7 +34,7 @@ constexpr int64_t kLayers = 8;
 
 struct ContextDeleter { void operator()(ggml_context * value) const { ggml_free(value); } };
 struct AllocatorDeleter { void operator()(ggml_gallocr_t value) const { ggml_gallocr_free(value); } };
-struct BackendDeleter { void operator()(ggml_backend_t value) const { ggml_backend_free(value); } };
+struct BackendDeleter { void operator()(ggml_backend_t value) const { core::free_backend(value); } };
 struct SchedulerDeleter { void operator()(ggml_backend_sched_t value) const { ggml_backend_sched_free(value); } };
 
 void validate_audio(int rate, int channels, const std::vector<float> & samples) {
@@ -174,7 +174,10 @@ public:
         store.upload();
         if (execution.backend_type() == core::BackendType::Cpu) {
             blas.reset(ggml_backend_init_by_name("BLAS", nullptr));
-            if (blas) core::set_backend_threads(blas.get(), execution.config().threads);
+            if (blas) {
+                core::install_backend_cancellation_abort_hook(blas.get());
+                core::set_backend_threads(blas.get(), execution.config().threads);
+            }
         }
         DetectionOptions defaults;
         if (causal) { defaults.threshold = 0.5; defaults.min_speech_frames = 8; }
@@ -339,7 +342,7 @@ public:
             for (int layer = 0; layer < kLayers; ++layer) core::write_tensor_f32(cache_inputs[layer], retain_state ? caches[layer] : zeros);
         }
         const auto started = std::chrono::steady_clock::now();
-        const auto status = scheduler ? ggml_backend_sched_graph_compute(scheduler.get(), graph)
+        const auto status = scheduler ? core::compute_backend_sched_graph(scheduler.get(), graph)
             : core::compute_graph(execution, graph, plan, "firered_vad");
         if (status != GGML_STATUS_SUCCESS)
             throw std::runtime_error("FireRed VAD graph execution failed");

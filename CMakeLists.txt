@@ -57,8 +57,19 @@ foreach(AUDIOCPP_MODEL_SPEC_FILE IN LISTS AUDIOCPP_MODEL_SPEC_FILES)
     get_filename_component(AUDIOCPP_MODEL_SPEC_FAMILY "${AUDIOCPP_MODEL_SPEC_FILE}" NAME_WE)
     file(READ "${AUDIOCPP_MODEL_SPEC_FILE}" AUDIOCPP_MODEL_SPEC_JSON)
     audiocpp_model_spec_literal(AUDIOCPP_MODEL_SPEC_LITERAL "${AUDIOCPP_MODEL_SPEC_JSON}")
-    string(APPEND AUDIOCPP_CONVERTER_MODEL_SPEC_ENTRIES
-        "    {\"${AUDIOCPP_MODEL_SPEC_FAMILY}\", ${AUDIOCPP_MODEL_SPEC_LITERAL}},\n")
+    string(JSON AUDIOCPP_MODEL_SPEC_SOURCE_COUNT LENGTH "${AUDIOCPP_MODEL_SPEC_JSON}" sources)
+    if (AUDIOCPP_MODEL_SPEC_SOURCE_COUNT GREATER 0)
+        math(EXPR AUDIOCPP_MODEL_SPEC_SOURCE_LAST "${AUDIOCPP_MODEL_SPEC_SOURCE_COUNT} - 1")
+        foreach(AUDIOCPP_MODEL_SPEC_SOURCE_INDEX RANGE ${AUDIOCPP_MODEL_SPEC_SOURCE_LAST})
+            string(JSON AUDIOCPP_MODEL_SPEC_SOURCE_FORMAT GET "${AUDIOCPP_MODEL_SPEC_JSON}"
+                sources ${AUDIOCPP_MODEL_SPEC_SOURCE_INDEX} format)
+            if (AUDIOCPP_MODEL_SPEC_SOURCE_FORMAT STREQUAL "gguf")
+                string(APPEND AUDIOCPP_CONVERTER_MODEL_SPEC_ENTRIES
+                    "    {\"${AUDIOCPP_MODEL_SPEC_FAMILY}\", ${AUDIOCPP_MODEL_SPEC_LITERAL}},\n")
+                break()
+            endif()
+        endforeach()
+    endif()
     string(APPEND AUDIOCPP_NATIVE_PACKAGE_SPEC_ENTRIES
         "    {\"${AUDIOCPP_MODEL_SPEC_FAMILY}\", ${AUDIOCPP_MODEL_SPEC_LITERAL}},\n")
     if (AUDIOCPP_DEPLOYMENT_BUILD)
@@ -443,6 +454,7 @@ add_compile_options(
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wpedantic>
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-pedantic-errors>
     $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/permissive->
+    $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>
 )
 
 set(AUDIOCPP_MODEL_SET "full" CACHE STRING "Model composite to build: full, core, or custom")
@@ -456,6 +468,9 @@ set(AUDIOCPP_LIBYAML_COMPILE_DEFINITIONS
     YAML_VERSION_PATCH=5
     YAML_VERSION_STRING=\"0.2.5\"
 )
+if (CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    list(FILTER AUDIOCPP_LIBYAML_COMPILE_DEFINITIONS EXCLUDE REGEX "^_(POSIX|XOPEN)_")
+endif()
 
 function(audiocpp_configure_runtime_object target_name)
     target_include_directories(${target_name} PUBLIC
@@ -542,6 +557,8 @@ add_library(engine_core OBJECT
     src/framework/assets/bundled_assets.cpp
     src/framework/core/module.cpp
     src/framework/core/backend.cpp
+    src/framework/core/matmul_weight_store.cpp
+    src/framework/core/cancel.cpp
     src/framework/core/attention_fallback.cpp
     src/framework/core/deferred_tensor_writer.cpp
     src/framework/core/graph_workspace.cpp
@@ -569,9 +586,11 @@ add_library(engine_core OBJECT
     src/framework/runtime/artifacts.cpp
     src/framework/runtime/cache.cpp
     src/framework/runtime/graph_executor.cpp
+    src/framework/runtime/lora_runtime.cpp
     src/framework/runtime/graph_optimizer.cpp
     src/framework/runtime/host_ops.cpp
     src/framework/decoders/ctc_host_decoder.cpp
+    src/framework/decoders/hotword_decoder.cpp
     src/framework/runtime/kv_cache.cpp
     src/framework/runtime/bounded_static_kv_decode.cpp
     src/framework/runtime/greedy_causal_decoder.cpp
@@ -581,6 +600,7 @@ add_library(engine_core OBJECT
     src/framework/midi/midi_file.cpp
     src/framework/io/filesystem.cpp
     src/framework/io/disk_cache.cpp
+    src/framework/io/cache_key.cpp
     # Vision/video modules, runtimes and media helpers.
     src/framework/vision/media/image.cpp
     src/framework/vision/media/processing.cpp
@@ -599,11 +619,50 @@ add_library(engine_core OBJECT
     src/framework/io/text.cpp
     src/framework/text/chinese_normalization.cpp
     src/framework/text/chinese_variant.cpp
+    src/framework/text/pronunciation/japanese_kanji.cpp
+    src/framework/text/pronunciation/japanese.cpp
+    src/framework/text/pronunciation/lexicon.cpp
+    src/framework/text/pronunciation/phoneme_alignment.cpp
+    src/framework/text/pronunciation/jieba_segmenter.cpp
+    src/framework/text/pronunciation/mandarin_pinyin.cpp
+    src/framework/text/pronunciation/mecab_reader.cpp
+    src/framework/text/transliteration/ascii.cpp
+    src/framework/text/transliteration/japanese_kana.cpp
+    src/framework/text/transliteration/korean_hangul.cpp
     src/framework/text/chunking.cpp
+    src/framework/text/word_segmentation.cpp
+    src/framework/text/codepoints.cpp
+    src/framework/text/language.cpp
+    src/framework/text/markup_tags.cpp
     src/framework/text/subtitle.cpp
-    src/framework/text/moss_tts_normalization.cpp
     src/framework/text/text_normalization.cpp
-    src/framework/text/unicode_normalization.cpp
+    src/framework/text/preparation.cpp
+    src/framework/text/language_normalizer.cpp
+    src/framework/text/TN/frontend.cpp
+    src/framework/text/TN/rules.cpp
+    src/framework/text/TN/lexicon.cpp
+    src/framework/text/TN/language_pack.cpp
+    src/framework/text/TN/languages.cpp
+    src/framework/text/TN/english.cpp
+    src/framework/text/TN/number_words.cpp
+    src/framework/text/TN/rendering.cpp
+    src/framework/text/TN/text_rules.cpp
+    src/framework/text/TN/layout.cpp
+    src/framework/text/TN/cjk.cpp
+    src/framework/text/TN/danish.cpp
+    src/framework/text/TN/french.cpp
+    src/framework/text/TN/german.cpp
+    src/framework/text/TN/spanish.cpp
+    src/framework/text/TN/italian.cpp
+    src/framework/text/TN/turkish.cpp
+    src/framework/text/TN/dutch.cpp
+    src/framework/text/TN/hungarian.cpp
+    src/framework/text/TN/czech.cpp
+    src/framework/text/TN/vietnamese.cpp
+    src/framework/text/TN/arabic.cpp
+    src/framework/text/TN/hindi.cpp
+    src/framework/text/TN/korean.cpp
+    src/framework/text/TN/russian.cpp
     src/framework/io/yaml.cpp
     src/framework/io/binary.cpp
     src/framework/io/safetensors.cpp
@@ -633,11 +692,13 @@ add_library(engine_core OBJECT
     src/framework/modules/asr_helpers.cpp
     src/framework/modules/conv_modules.cpp
     src/framework/modules/zipformer_modules.cpp
+    src/framework/modules/speech_encoders/zipformer_encoder_runtime.cpp
+    src/framework/modules/speech_encoders/zipformer_fbank.cpp
     src/framework/modules/speech_encoders/whisper_embedding.cpp
     src/framework/modules/speech_decoders/ming_flow_runtime.cpp
     src/framework/modules/speech_encoders/whisper_frontend.cpp
-    src/framework/modules/speaker_encoders/campplus_encoder.cpp
-    src/framework/modules/speech_encoders/s3_tokenizer.cpp
+    src/framework/modules/speaker_encoders/campplus_encoder_runtime.cpp
+    src/framework/modules/speech_encoders/s3_tokenizer_runtime.cpp
     src/framework/codecs/nemo_nano_codec_runtime.cpp
     src/framework/modules/pitch_extractors/rmvpe_pitch_extractor.cpp
     src/framework/modules/vocoders/bigvgan_vocoder.cpp
@@ -648,7 +709,7 @@ add_library(engine_core OBJECT
     src/framework/modules/speech_encoders/wavlm_encoder.cpp
     src/framework/modules/speech_encoders/sanm.cpp
     src/framework/modules/optimizations/fast_conv_modules.cpp
-    src/framework/modules/optimizations/conv1d_direct.cpp
+    src/framework/modules/conv1d_direct.cpp
     src/framework/modules/optimizations/fast_projection_modules.cpp
     src/framework/modules/recurrent_modules.cpp
     src/framework/modules/streaming_conv_modules.cpp
@@ -679,12 +740,14 @@ add_library(engine_core OBJECT
     src/framework/modules/attention/cross_attention.cpp
     src/framework/modules/transformers/transformer_blocks.cpp
     src/framework/modules/conditioning_modules.cpp
+    src/framework/modules/speech_encoders/conformer_encoder_runtime.cpp
     src/framework/modules/conformer_modules.cpp
     src/framework/modules/ebranchformer_modules.cpp
     src/framework/sampling/device_denoiser_runtime.cpp
     src/framework/sampling/flow_sampler_runtime.cpp
     src/framework/modules/predictor_modules.cpp
     src/framework/modules/positional_modules.cpp
+    src/framework/modules/text_encoders/modernbert_runtime.cpp
     src/framework/modules/text_encoders/t5_base_encoder.cpp
     src/framework/modules/text_encoders/t5_encoder_runtime.cpp
     src/framework/modules/text_encoders/t5_gemma_encoder.cpp
@@ -692,6 +755,7 @@ add_library(engine_core OBJECT
     src/framework/modules/transformers/gemma_decoder.cpp
     src/framework/modules/optimizations/fast_kv_modules.cpp
     src/framework/tokenizers/hf_tokenizer_json.cpp
+    src/framework/tokenizers/hf_unigram.cpp
     src/framework/tokenizers/llama_bpe.cpp
     src/framework/tokenizers/qwen_bpe_bundle.cpp
     external/llama_tokenizer/bpe-core.cpp
@@ -700,6 +764,7 @@ add_library(engine_core OBJECT
     src/framework/tokenizers/sentencepiece.cpp
     src/framework/audio/fft.cpp
     src/framework/audio/kaldi_fbank.cpp
+    src/framework/audio/loudness.cpp
     src/framework/audio/activity.cpp
     src/framework/audio/probability_segmenter.cpp
     src/framework/audio/activity_graph.cpp
@@ -718,9 +783,11 @@ add_library(engine_core OBJECT
     src/framework/audio/output.cpp
     src/framework/audio/utilities/rnnoise.cpp
     src/framework/audio/utilities/utility_api.cpp
+    src/framework/audio/time_stretch.cpp
     src/framework/audio/waveform_ops.cpp
     src/framework/audio/wav_reader.cpp
     src/framework/audio/wav_writer.cpp
+    src/framework/audio/output_processing.cpp
     src/framework/audio/utilities/zipenhancer.cpp
     src/framework/runtime/flow_kv_cache.cpp
     src/framework/modules/speaker_encoders/ecapa_tdnn_runtime.cpp
@@ -729,11 +796,14 @@ add_library(engine_core OBJECT
     src/framework/codecs/heartcodec_runtime.cpp
     src/framework/codecs/fish_dac_codec_runtime.cpp
     src/framework/codecs/mel_latent_vae44k_runtime.cpp
+    src/framework/codecs/spectrostream_codec_runtime.cpp
+    src/framework/codecs/dac_autoencoder_runtime.cpp
     src/framework/codecs/mimi_codec_runtime.cpp
-    src/framework/codecs/mimi_latent_decoder_runtime.cpp
+    src/framework/codecs/mimi_decoder_runtime.cpp
     src/framework/codecs/moss_audio_tokenizer_codec_runtime.cpp
     src/framework/codecs/neural_audio.cpp
     src/framework/codecs/oobleck_audio_vae_runtime.cpp
+    src/framework/codecs/semantic_dac_vae_runtime.cpp
     src/framework/codecs/redae_codec_runtime.cpp
     src/framework/codecs/qwen3_audio_tokenizer_encoder.cpp
     src/framework/codecs/qwen3_audio_tokenizer_decoder.cpp
@@ -749,8 +819,17 @@ add_library(engine_core OBJECT
     src/framework/sampling/hf_sampler.cpp
     src/framework/sampling/noise.cpp
     src/framework/sampling/torch_random.cpp
+    src/framework/sampling/torch_cpu_random.cpp
 )
 audiocpp_configure_runtime_object(engine_core)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # Keep multiply-add rounding identical to torch's CPU normal kernel.
+    set_source_files_properties(src/framework/sampling/torch_cpu_random.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    # Keep the float32 filter rounding identical to torchaudio's lfilter.
+    set_source_files_properties(src/framework/audio/loudness.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 
 # These two small built-in model paths are kept outside the selectable composite list for now.
 add_library(engine_model_silero_vad OBJECT
@@ -853,6 +932,17 @@ audiocpp_add_model(sidon
         engine::models::sidon::make_sidon_loader
 )
 
+audiocpp_add_model(dialogue_sidon2
+    SOURCES
+        src/models/dialogue_sidon2/frontend.cpp
+        src/models/dialogue_sidon2/runtime.cpp
+        src/models/dialogue_sidon2/session.cpp
+    INCLUDES
+        engine/models/dialogue_sidon2/session.h
+    LOADERS
+        engine::models::dialogue_sidon2::make_dialogue_sidon2_loader
+)
+
 audiocpp_add_model(tone_color_vc
     SOURCES
         src/models/tone_color_vc/runtime.cpp
@@ -883,21 +973,31 @@ audiocpp_add_model(pulsevad
         engine::models::pulsevad::make_pulsevad_loader
 )
 
-# Earshot VAD: plain C++ port with bundled weights (assets/framework/models/earshot_vad).
+# Earshot VAD: plain C++ ports with bundled weights. earshot_vad is Earshot 1.2.2
+# (assets/framework/models/earshot_vad), earshot2_vad is Earshot 2.0.0
+# (assets/framework/models/earshot2_vad); they share the loader and session.
 audiocpp_add_model(earshot_vad
     SOURCES
+        src/community_models/earshot_vad/common.cpp
         src/community_models/earshot_vad/runtime.cpp
+        src/community_models/earshot_vad/earshot2.cpp
         src/community_models/earshot_vad/session.cpp
     INCLUDES
         engine/community_models/earshot_vad/session.h
     LOADERS
         engine::community_models::earshot_vad::make_earshot_vad_loader
+        engine::community_models::earshot_vad::make_earshot2_vad_loader
     ALIASES
         earshot
+        earshot2_vad
+        earshot2
 )
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    # Keep multiply-add rounding identical to the Rust reference.
-    set_source_files_properties(src/community_models/earshot_vad/runtime.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    # Keep multiply-add rounding identical to the Rust references.
+    set_source_files_properties(
+        src/community_models/earshot_vad/runtime.cpp
+        src/community_models/earshot_vad/earshot2.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
 audiocpp_add_model(smart_turn
@@ -945,6 +1045,39 @@ audiocpp_add_model(ast_audioset
     LOADERS
         engine::models::ast_audioset::make_ast_audioset_loader
 )
+
+audiocpp_add_model(deformer
+    SOURCES
+        src/community_models/deformer/assets.cpp
+        src/community_models/deformer/runtime.cpp
+        src/community_models/deformer/session.cpp
+    INCLUDES
+        engine/community_models/deformer/session.h
+    LOADERS
+        engine::models::deformer::make_deformer_loader
+)
+
+audiocpp_add_model(dbs
+    SOURCES
+        src/models/dbs/assets.cpp
+        src/models/dbs/graph.cpp
+        src/models/dbs/separator.cpp
+        src/models/dbs/runtime.cpp
+        src/models/dbs/session.cpp
+    INCLUDES
+        engine/models/dbs/session.h
+    LOADERS
+        engine::models::dbs::make_dbs_loader
+)
+
+# Reuse the build's existing cuDNN dependency; ordinary CUDA/CPU builds retain GGML LSTMs.
+if (TARGET engine_model_dbs AND ENGINE_ENABLE_CUDA AND GGML_CUDA_CUDNN_CONV2D)
+    find_package(CUDAToolkit REQUIRED)
+    target_sources(engine_model_dbs PRIVATE src/models/dbs/lstm_cudnn.cpp)
+    target_include_directories(engine_model_dbs PRIVATE ${CUDNN_INCLUDE_DIR})
+    target_compile_definitions(engine_model_dbs PRIVATE ENGINE_DBS_CUDNN=1)
+    target_link_libraries(engine_model_dbs PRIVATE CUDA::cudart ${CUDNN_LIBRARY})
+endif()
 
 audiocpp_add_model(roformer
     SOURCES
@@ -1072,6 +1205,19 @@ audiocpp_add_model(voice_isolator
         engine::models::voice_isolator::make_voice_isolator_loader
 )
 
+audiocpp_add_model(overtone
+    SOURCES
+        src/community_models/overtone/config.cpp
+        src/community_models/overtone/network.cpp
+        src/community_models/overtone/runtime.cpp
+        src/community_models/overtone/session.cpp
+        src/community_models/overtone/spectral.cpp
+    INCLUDES
+        engine/community_models/overtone/session.h
+    LOADERS
+        engine::models::overtone::make_overtone_loader
+)
+
 audiocpp_add_model(glm_tts
     SOURCES
         src/community_models/glm_tts/assets.cpp
@@ -1094,11 +1240,8 @@ audiocpp_add_model(kroko_asr
     SOURCES
         src/community_models/kroko_asr/assets.cpp
         src/community_models/kroko_asr/decoder.cpp
-        src/community_models/kroko_asr/encoder.cpp
-        src/community_models/kroko_asr/frontend.cpp
         src/community_models/kroko_asr/session.cpp
         src/community_models/kroko_asr/tokenizer.cpp
-        src/community_models/kroko_asr/zipformer.cpp
     INCLUDES
         engine/community_models/kroko_asr/session.h
     LOADERS
@@ -1137,12 +1280,9 @@ endif()
 audiocpp_add_model(sherpa_kws
     SOURCES
         src/models/sherpa_kws/assets.cpp
-        src/models/sherpa_kws/encoder.cpp
-        src/models/sherpa_kws/frontend.cpp
         src/models/sherpa_kws/keyword_decoder.cpp
         src/models/sherpa_kws/session.cpp
         src/models/sherpa_kws/transducer.cpp
-        src/models/sherpa_kws/zipformer.cpp
     INCLUDES
         engine/models/sherpa_kws/session.h
     LOADERS
@@ -1163,6 +1303,22 @@ audiocpp_add_model(outetts
     DEPENDS
         qwen3_asr
         qwen3_forced_aligner
+)
+
+audiocpp_add_model(voxtream3
+    SOURCES
+        src/community_models/voxtream3/session.cpp
+        src/community_models/voxtream3/generation.cpp
+        src/community_models/voxtream3/heads.cpp
+        src/community_models/voxtream3/llama3_decoder.cpp
+        src/community_models/voxtream3/phonemes.cpp
+        src/community_models/voxtream3/speaker.cpp
+        src/community_models/voxtream3/codec.cpp
+    INCLUDES
+        engine/community_models/voxtream3/session.h
+    LOADERS
+        engine::community_models::voxtream3::make_voxtream3_loader
+    OBJECT_LIBRARIES utf8proc_vendor
 )
 
 audiocpp_add_model(voxtral_tts
@@ -1217,7 +1373,6 @@ audiocpp_add_model(parakeet_tdt
         src/community_models/parakeet_tdt/decoder.cpp
         src/community_models/parakeet_tdt/frame_cleaner.cpp
         src/community_models/parakeet_tdt/kda_predictor.cpp
-        src/community_models/parakeet_tdt/hotwords.cpp
         src/community_models/parakeet_tdt/phonon_streaming.cpp
         src/community_models/parakeet_tdt/frontend.cpp
         src/community_models/parakeet_tdt/weights.cpp
@@ -1234,6 +1389,7 @@ audiocpp_add_model(parakeet_tdt
         underdog_bark3
         haas_asr
         fluid_speech
+    OBJECT_LIBRARIES utf8proc_vendor
 )
 
 audiocpp_add_model(personaplex
@@ -1256,6 +1412,12 @@ if (ENGINE_ENABLE_NEON)
         src/community_models/sanotts/neon_istft.cpp
         src/community_models/sanotts/neon_weights.cpp)
 endif()
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+    # neon_istft.cpp has an SSE4.1 build (runtime-checked in available()).
+    set_source_files_properties(src/community_models/sanotts/neon_istft.cpp PROPERTIES COMPILE_OPTIONS "-msse4.1")
+    # neon_decoder.cpp has an AVX build (runtime-checked in SanoTtsNeonDecoder::available()).
+    set_source_files_properties(src/community_models/sanotts/neon_decoder.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+endif()
 audiocpp_add_model(sanotts
     SOURCES
         src/community_models/sanotts/assets.cpp
@@ -1275,13 +1437,44 @@ audiocpp_add_model(inflect_v2
     SOURCES
         src/community_models/inflect_v2/assets.cpp
         src/community_models/inflect_v2/frontend.cpp
-        src/community_models/inflect_v2/runtime.cpp
         src/community_models/inflect_v2/rknn_decoder.cpp
         src/community_models/inflect_v2/session.cpp
     INCLUDES
         engine/community_models/inflect_v2/session.h
     LOADERS
         engine::models::inflect_v2::make_inflect_v2_loader
+)
+
+audiocpp_add_model(chotu_tts
+    SOURCES
+        src/community_models/chotu_tts/assets.cpp
+        src/community_models/chotu_tts/frontend.cpp
+        src/community_models/chotu_tts/encoder.cpp
+        src/community_models/chotu_tts/decoder.cpp
+        src/community_models/chotu_tts/vocoder.cpp
+        src/community_models/chotu_tts/session.cpp
+    INCLUDES
+        engine/community_models/chotu_tts/session.h
+    LOADERS
+        engine::community_models::chotu_tts::make_chotu_tts_loader
+)
+if (MSVC)
+    target_compile_options(engine_model_chotu_tts PRIVATE /utf-8)
+endif()
+
+audiocpp_add_model(mesm_tts
+    SOURCES
+        src/community_models/mesm_tts/assets.cpp
+        src/community_models/mesm_tts/frontend.cpp
+        src/community_models/mesm_tts/text_side.cpp
+        src/community_models/mesm_tts/decoder.cpp
+        src/community_models/mesm_tts/weights.cpp
+        src/community_models/mesm_tts/vocoder.cpp
+        src/community_models/mesm_tts/session.cpp
+    INCLUDES
+        engine/community_models/mesm_tts/session.h
+    LOADERS
+        engine::community_models::mesm_tts::make_mesm_tts_loader
 )
 
 audiocpp_add_model(tiny_voca
@@ -1337,7 +1530,6 @@ audiocpp_add_model(piper_tts
     SOURCES
         src/community_models/piper_tts/assets.cpp
         src/community_models/piper_tts/frontend.cpp
-        src/community_models/piper_tts/vits_runtime.cpp
         src/community_models/piper_tts/rknn_decoder.cpp
         src/community_models/piper_tts/rknn_duration_encoder.cpp
         src/community_models/piper_tts/session.cpp
@@ -1383,6 +1575,22 @@ audiocpp_add_model(gigaedge_tts
         engine/community_models/gigaedge_tts/session.h
     LOADERS
         engine::models::gigaedge_tts::make_gigaedge_tts_loader
+)
+if (MSVC)
+    target_compile_options(engine_model_gigaedge_tts PRIVATE /utf-8)
+endif()
+
+audiocpp_add_model(gigaedge_enhance
+    SOURCES
+        src/community_models/gigaedge_enhance/assets.cpp
+        src/community_models/gigaedge_enhance/network.cpp
+        src/community_models/gigaedge_enhance/rknn_quality48.cpp
+        src/community_models/gigaedge_enhance/session.cpp
+        src/community_models/gigaedge_enhance/weights.cpp
+    INCLUDES
+        engine/community_models/gigaedge_enhance/session.h
+    LOADERS
+        engine::community_models::gigaedge_enhance::make_gigaedge_enhance_loader
 )
 
 audiocpp_add_model(kitten_tts2
@@ -1495,8 +1703,7 @@ audiocpp_add_model(zipvoice
     SOURCES
         src/community_models/zipvoice/session.cpp
         src/community_models/zipvoice/synthesize.cpp
-        src/community_models/zipvoice/emilia_tokenizer.cpp
-        src/community_models/zipvoice/jieba_segmenter.cpp
+        src/community_models/zipvoice/tokenizer.cpp
         src/community_models/zipvoice/weights.cpp
         src/community_models/zipvoice/zipformer.cpp
     INCLUDES
@@ -1627,6 +1834,19 @@ audiocpp_add_model(neutts
         engine::models::neutts::make_neutts_loader
 )
 
+audiocpp_add_model(neutts_mini
+    SOURCES
+        src/models/neutts_mini/assets.cpp
+        src/models/neutts_mini/codec.cpp
+        src/models/neutts_mini/frontend.cpp
+        src/models/neutts_mini/generator.cpp
+        src/models/neutts_mini/session.cpp
+    INCLUDES
+        engine/models/neutts_mini/session.h
+    LOADERS
+        engine::models::neutts_mini::make_neutts_mini_loader
+)
+
 audiocpp_add_model(moss_soundeffect
     SOURCES
         src/models/moss_soundeffect/assets.cpp
@@ -1688,7 +1908,6 @@ audiocpp_add_model(pocket_tts
         src/models/pocket_tts/backend_weights.cpp
         src/models/pocket_tts/acoustic_model.cpp
         src/models/pocket_tts/flow_lm.cpp
-        src/models/pocket_tts/mimi_encoder.cpp
         src/models/pocket_tts/text_conditioner.cpp
         src/models/pocket_tts/voice_state_assets.cpp
         src/models/pocket_tts/voice_conditioner.cpp
@@ -1709,7 +1928,6 @@ audiocpp_add_model(pocket_tts_small
         src/models/pocket_tts_small/assets.cpp
         src/models/pocket_tts_small/conditioning.cpp
         src/models/pocket_tts_small/flow_lm.cpp
-        src/models/pocket_tts_small/mimi_encoder.cpp
         src/models/pocket_tts_small/session.cpp
     INCLUDES
         engine/models/pocket_tts_small/session.h
@@ -1796,6 +2014,7 @@ audiocpp_add_model(moss_tts_v15
     SOURCES
         src/community_models/moss_tts_v15/assets.cpp
         src/community_models/moss_tts_v15/prompt.cpp
+        src/community_models/moss_tts_v15/text_normalization.cpp
         src/community_models/moss_tts_v15/session.cpp
         src/community_models/moss_tts_v15/loader.cpp
     INCLUDES
@@ -1816,6 +2035,36 @@ audiocpp_add_model(moss_voicegen
         engine::models::moss_voicegen::make_moss_voicegen_loader
     DEPENDS
         moss
+)
+
+# The encoder kernels repeat the separate roundings of the ggml nodes they replace.
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # clang-cl ignores the option without the prefix.
+    set_source_files_properties(src/community_models/tinyasr/encoder_kernels.cpp
+        PROPERTIES COMPILE_OPTIONS "$<$<BOOL:${MSVC}>:/clang:>-ffp-contract=off")
+endif()
+audiocpp_add_model(tinyasr
+    SOURCES
+        src/community_models/tinyasr/assets.cpp
+        src/community_models/tinyasr/decoder.cpp
+        src/community_models/tinyasr/encoder.cpp
+        src/community_models/tinyasr/encoder_kernels.cpp
+        src/community_models/tinyasr/segmentation.cpp
+        src/community_models/tinyasr/session.cpp
+        src/community_models/tinyasr/text.cpp
+    INCLUDES
+        engine/community_models/tinyasr/session.h
+    LOADERS
+        engine::community_models::tinyasr::make_tinyasr_loader
+)
+
+audiocpp_add_model(beat_this
+    SOURCES
+        src/community_models/beat_this/network.cpp
+        src/community_models/beat_this/processing.cpp
+        src/community_models/beat_this/session.cpp
+    INCLUDES engine/community_models/beat_this/session.h
+    LOADERS engine::community_models::beat_this::make_beat_this_loader
 )
 
 audiocpp_add_model(dettato
@@ -1856,6 +2105,24 @@ if (TARGET engine_model_talkinghead AND ENGINE_ENABLE_ANE AND ENGINE_ENABLE_META
         PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_include_directories(engine_model_talkinghead PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/talkinghead-generated")
     target_compile_definitions(engine_model_talkinghead PRIVATE ENGINE_TALKINGHEAD_ANE=1)
+endif()
+
+audiocpp_add_model(yingmusic_singer_plus
+    SOURCES src/models/yingmusic_singer_plus/assets.cpp
+        src/models/yingmusic_singer_plus/session.cpp
+        src/models/yingmusic_singer_plus/pipeline.cpp
+        src/models/yingmusic_singer_plus/frontend.cpp
+        src/models/yingmusic_singer_plus/mandarin_encoder.cpp
+        src/models/yingmusic_singer_plus/mandarin.cpp
+        src/models/yingmusic_singer_plus/codec.cpp
+        src/models/yingmusic_singer_plus/melody.cpp
+        src/models/yingmusic_singer_plus/conditioning.cpp
+        src/models/yingmusic_singer_plus/denoiser.cpp
+    INCLUDES engine/models/yingmusic_singer_plus/session.h
+    LOADERS engine::models::yingmusic_singer_plus::make_yingmusic_singer_plus_loader
+)
+if (MSVC)
+    target_compile_options(engine_model_yingmusic_singer_plus PRIVATE /utf-8)
 endif()
 
 audiocpp_add_model(foundation_1
@@ -1908,7 +2175,6 @@ audiocpp_add_model(muscriptor
 audiocpp_add_model(voxcpm2
     SOURCES
         src/models/voxcpm2/assets.cpp
-        src/models/voxcpm2/audiovae.cpp
         src/models/voxcpm2/generator.cpp
         src/models/voxcpm2/loader.cpp
         src/models/voxcpm2/minicpm.cpp
@@ -1923,7 +2189,6 @@ audiocpp_add_model(voxcpm2
 audiocpp_add_model(voxcpm1
     SOURCES
         src/community_models/voxcpm1/assets.cpp
-        src/community_models/voxcpm1/audiovae.cpp
         src/community_models/voxcpm1/generator.cpp
         src/community_models/voxcpm1/minicpm.cpp
         src/community_models/voxcpm1/session.cpp
@@ -1933,6 +2198,10 @@ audiocpp_add_model(voxcpm1
     LOADERS
         engine::community_models::voxcpm1::make_voxcpm1_loader
 )
+
+add_library(engine_vibevoice_codec_runtime OBJECT EXCLUDE_FROM_ALL
+    src/framework/codecs/vibevoice_codec_runtime.cpp)
+audiocpp_configure_runtime_object(engine_vibevoice_codec_runtime)
 
 audiocpp_add_model(vibevoice
     SOURCES
@@ -1946,12 +2215,31 @@ audiocpp_add_model(vibevoice
         src/models/vibevoice/lora.cpp
         src/models/vibevoice/scheduler.cpp
         src/models/vibevoice/session.cpp
-        src/models/vibevoice/tokenizer_audio.cpp
         src/models/vibevoice/tokenizer_text.cpp
     INCLUDES
         engine/models/vibevoice/loader.h
     LOADERS
         engine::models::vibevoice::make_vibevoice_loader
+    OBJECT_LIBRARIES
+        engine_vibevoice_codec_runtime
+)
+
+audiocpp_add_model(haru
+    SOURCES
+        src/community_models/haru/assets.cpp
+        src/community_models/haru/audio_projection.cpp
+        src/community_models/haru/backbone.cpp
+        src/community_models/haru/codec.cpp
+        src/community_models/haru/conversation.cpp
+        src/community_models/haru/iq_backbone.cpp
+        src/community_models/haru/meanflow.cpp
+        src/community_models/haru/session.cpp
+    INCLUDES
+        engine/community_models/haru/session.h
+    LOADERS
+        engine::community_models::haru::make_haru_loader
+    OBJECT_LIBRARIES
+        engine_vibevoice_codec_runtime
 )
 
 audiocpp_add_model(vibevoice_asr
@@ -1963,7 +2251,6 @@ audiocpp_add_model(vibevoice_asr
         src/models/vibevoice_asr/postprocess.cpp
         src/models/vibevoice_asr/session.cpp
         src/models/vibevoice_asr/speech_encoder.cpp
-        src/models/vibevoice_asr/speech_tokenizer.cpp
         src/models/vibevoice_asr/text_decoder.cpp
         src/models/vibevoice_asr/tokenizer_text.cpp
     INCLUDES
@@ -1971,6 +2258,8 @@ audiocpp_add_model(vibevoice_asr
     LOADERS
         engine::models::vibevoice_asr::make_vibevoice_asr_loader
         engine::models::vibevoice_asr::make_vibevoice_asr_streaming_loader
+    OBJECT_LIBRARIES
+        engine_vibevoice_codec_runtime
 )
 
 audiocpp_add_model(voxtral_realtime
@@ -1988,6 +2277,28 @@ audiocpp_add_model(voxtral_realtime
         engine::models::voxtral_realtime::make_voxtral_realtime_loader
 )
 
+# Realtime Thinker uses the Drama 3 backbone without its speech decoder.
+add_library(engine_fish_backbone OBJECT EXCLUDE_FROM_ALL
+    src/community_models/fish_drama3/backbone.cpp)
+audiocpp_configure_runtime_object(engine_fish_backbone)
+
+audiocpp_add_model(fish_realtime
+    SOURCES
+        src/community_models/fish_realtime/atd.cpp
+        src/community_models/fish_realtime/model.cpp
+        src/community_models/fish_realtime/thinker.cpp
+        src/community_models/fish_realtime/turn_decoder.cpp
+    INCLUDES
+        engine/community_models/fish_realtime/session.h
+    LOADERS
+        engine::community_models::fish_realtime::make_fish_atd_loader
+        engine::community_models::fish_realtime::make_fish_realtime_loader
+    OBJECT_LIBRARIES
+        engine_fish_backbone
+    ALIASES
+        fish_atd
+)
+
 audiocpp_add_model(fish_audio
     SOURCES
         src/models/fish_audio/ar.cpp
@@ -1995,6 +2306,7 @@ audiocpp_add_model(fish_audio
         src/models/fish_audio/generator.cpp
         src/models/fish_audio/loader.cpp
         src/models/fish_audio/prompt_builder.cpp
+        src/models/fish_audio/reference_disk_cache.cpp
         src/models/fish_audio/session.cpp
         src/models/fish_audio/tokenizer_text.cpp
     INCLUDES
@@ -2007,6 +2319,7 @@ add_library(utf8proc_vendor OBJECT external/utf8proc/utf8proc.c)
 set_target_properties(utf8proc_vendor PROPERTIES EXCLUDE_FROM_ALL TRUE POSITION_INDEPENDENT_CODE ON)
 target_include_directories(utf8proc_vendor PUBLIC external/utf8proc)
 target_compile_definitions(utf8proc_vendor PUBLIC UTF8PROC_STATIC)
+target_link_libraries(engine_core PRIVATE utf8proc_vendor)
 
 audiocpp_add_model(ming3_audio
     SOURCES
@@ -2054,10 +2367,9 @@ audiocpp_add_model(plapre
 audiocpp_add_model(fish_drama3
     SOURCES
         src/community_models/fish_drama3/assets.cpp
-        src/community_models/fish_drama3/backbone.cpp
-        src/community_models/fish_drama3/cache_key.cpp
         src/community_models/fish_drama3/generator.cpp
         src/community_models/fish_drama3/loader.cpp
+        src/community_models/fish_drama3/postprocess.cpp
         src/community_models/fish_drama3/prompt.cpp
         src/community_models/fish_drama3/reference_cache.cpp
         src/community_models/fish_drama3/session.cpp
@@ -2068,6 +2380,7 @@ audiocpp_add_model(fish_drama3
     LOADERS
         engine::models::fish_drama3::make_fish_drama3_loader
     OBJECT_LIBRARIES
+        engine_fish_backbone
         utf8proc_vendor
 )
 
@@ -2075,10 +2388,8 @@ audiocpp_add_model(zonos3
     SOURCES
         src/community_models/zonos3/assets.cpp
         src/community_models/zonos3/backbone.cpp
-        src/community_models/zonos3/codec_decoder.cpp
         src/community_models/zonos3/generator.cpp
         src/community_models/zonos3/loader.cpp
-        src/community_models/zonos3/npy.cpp
         src/community_models/zonos3/prompt.cpp
         src/community_models/zonos3/reference_encoder.cpp
         src/community_models/zonos3/resample.cpp
@@ -2086,12 +2397,29 @@ audiocpp_add_model(zonos3
         src/community_models/zonos3/session.cpp
         src/community_models/zonos3/speaker_encoder.cpp
         src/community_models/zonos3/ssl_teacher.cpp
-        src/community_models/zonos3/textnorm.cpp
-        src/community_models/zonos3/tokenizer.cpp
+        src/community_models/zonos3/shared/codec_decoder.cpp
+        src/community_models/zonos3/shared/npy.cpp
+        src/community_models/zonos3/shared/textnorm.cpp
+        src/community_models/zonos3/shared/tokenizer.cpp
+        src/community_models/zonos3_small/assets.cpp
+        src/community_models/zonos3_small/backbone.cpp
+        src/community_models/zonos3_small/loader.cpp
+        src/community_models/zonos3_small/prompt.cpp
+        src/community_models/zonos3_small/refcomp.cpp
+        src/community_models/zonos3_small/sampler.cpp
+        src/community_models/zonos3_small/session.cpp
+        src/community_models/zonos3_small/tags.cpp
+        src/community_models/zonos3_small/wave_encoder.cpp
     INCLUDES
         engine/community_models/zonos3/loader.h
+        engine/community_models/zonos3_small/loader.h
     LOADERS
         engine::models::zonos3::make_zonos3_loader
+        engine::models::zonos3::make_zonos3_small_loader
+    ALIASES
+        zonos3_small
+    OBJECT_LIBRARIES
+        utf8proc_vendor
 )
 
 audiocpp_add_model(zonos2
@@ -2152,7 +2480,6 @@ audiocpp_add_model(confucius4_tts
         src/models/confucius4_tts/s2a.cpp
         src/models/confucius4_tts/semantic_encoder.cpp
         src/models/confucius4_tts/session.cpp
-        src/models/confucius4_tts/style_encoder.cpp
         src/models/confucius4_tts/t2s.cpp
         src/models/confucius4_tts/tokenizer_text.cpp
         src/models/confucius4_tts/vocoder.cpp
@@ -2337,6 +2664,21 @@ audiocpp_add_model(irodori_tts
         utf8proc_vendor
 )
 
+audiocpp_add_model(irodori_tts_v5
+    SOURCES
+        src/models/irodori_tts_v5/assets.cpp
+        src/models/irodori_tts_v5/condition_encoder.cpp
+        src/models/irodori_tts_v5/dit.cpp
+        src/models/irodori_tts_v5/duration.cpp
+        src/models/irodori_tts_v5/lora.cpp
+        src/models/irodori_tts_v5/session.cpp
+        src/models/irodori_tts_v5/text.cpp
+    INCLUDES
+        engine/models/irodori_tts_v5/session.h
+    LOADERS
+        engine::models::irodori_tts_v5::make_irodori_tts_v5_loader
+)
+
 audiocpp_add_model(index_tts2
     SOURCES
         src/models/index_tts2/assets.cpp
@@ -2349,7 +2691,6 @@ audiocpp_add_model(index_tts2
         src/models/index_tts2/semantic_codec.cpp
         src/models/index_tts2/semantic_encoder.cpp
         src/models/index_tts2/session.cpp
-        src/models/index_tts2/style_encoder.cpp
         src/models/index_tts2/tokenizer_text.cpp
         src/models/index_tts2/vocoder.cpp
     INCLUDES
@@ -2378,7 +2719,6 @@ audiocpp_add_model(nemotron_asr
 audiocpp_add_model(gigaam_asr
     SOURCES
         src/models/gigaam_asr/assets.cpp
-        src/models/gigaam_asr/conformer.cpp
         src/models/gigaam_asr/frontend.cpp
         src/models/gigaam_asr/weights.cpp
         src/models/gigaam_asr/runtime.cpp
@@ -2390,12 +2730,39 @@ audiocpp_add_model(gigaam_asr
         engine::models::gigaam_asr::make_gigaam_asr_loader
 )
 
+audiocpp_add_model(speaker_encoders
+    ALIASES redimnet wespeaker
+    SOURCES
+        src/community_models/speaker_encoders/redimnet.cpp
+        src/community_models/speaker_encoders/wespeaker.cpp
+        src/community_models/speaker_encoders/session.cpp
+    INCLUDES
+        engine/community_models/speaker_encoders/session.h
+    LOADERS
+        engine::community_models::speaker_encoders::make_redimnet_loader
+        engine::community_models::speaker_encoders::make_wespeaker_loader
+)
+
+# GigaAM's VAD: its own family, on the gigaam_asr Conformer runtime.
+audiocpp_add_model(gigaam_vad
+    SOURCES
+        src/community_models/gigaam_vad/segments.cpp
+        src/community_models/gigaam_vad/session.cpp
+    INCLUDES
+        engine/community_models/gigaam_vad/session.h
+    LOADERS
+        engine::community_models::gigaam_vad::make_gigaam_vad_loader
+    DEPENDS
+        gigaam_asr
+)
+
 audiocpp_add_model(crisperwhisper
     SOURCES
         src/models/crisperwhisper/assets.cpp
         src/models/crisperwhisper/alignment.cpp
         src/models/crisperwhisper/transcript_alignment.cpp
         src/models/crisperwhisper/whisper_runtime.cpp
+        src/models/crisperwhisper/seek.cpp
         src/models/crisperwhisper/session.cpp
     INCLUDES
         engine/models/crisperwhisper/model.h
@@ -2424,6 +2791,29 @@ audiocpp_add_model(owsm_ctc
     LOADERS
         engine::models::owsm_ctc::make_owsm_ctc_loader
 )
+
+audiocpp_add_model(cohere_asr2
+    SOURCES
+        src/models/cohere_asr2/assets.cpp
+        src/models/cohere_asr2/weights.cpp
+        src/models/cohere_asr2/alignment_head.cpp
+        src/models/cohere_asr2/alignment.cpp
+        src/models/cohere_asr2/pipeline.cpp
+        src/models/cohere_asr2/session.cpp
+    INCLUDES
+        engine/models/cohere_asr2/model.h
+    LOADERS
+        engine::models::cohere_asr2::make_cohere_asr2_loader
+    OBJECT_LIBRARIES utf8proc_vendor
+)
+
+target_include_directories(engine_model_cohere_asr2 SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/external/sentencepiece/src
+    $<TARGET_PROPERTY:sentencepiece-static,INCLUDE_DIRECTORIES>)
+target_compile_definitions(engine_model_cohere_asr2 PRIVATE $<TARGET_PROPERTY:sentencepiece-static,COMPILE_DEFINITIONS>)
+if (MSVC)
+    target_compile_options(engine_model_cohere_asr2 PRIVATE /utf-8)
+endif()
 
 audiocpp_add_model(cohere_asr
     SOURCES
@@ -2467,6 +2857,59 @@ if (ENGINE_ENABLE_NEON)
         src/models/moonshine_asr/neon_weights.cpp)
 endif()
 
+audiocpp_add_model(ace_music
+    SOURCES
+        src/models/ace_music/assets.cpp
+        src/models/ace_music/decoder.cpp
+        src/models/ace_music/denoiser.cpp
+        src/models/ace_music/hybrid_stack.cpp
+        src/models/ace_music/language_model.cpp
+        src/models/ace_music/lyric_language.cpp
+        src/models/ace_music/render.cpp
+        src/models/ace_music/session.cpp
+        src/models/ace_music/text_encoders.cpp
+    INCLUDES
+        engine/models/ace_music/loader.h
+    LOADERS
+        engine::models::ace_music::make_ace_music_loader
+)
+if (TARGET engine_model_ace_music AND ENGINE_ENABLE_ANE AND ENGINE_ENABLE_METAL)
+    target_sources(engine_model_ace_music PRIVATE src/models/ace_music/ane/decoder.cpp)
+    target_compile_definitions(engine_model_ace_music PRIVATE ENGINE_ACE_MUSIC_ANE=1)
+endif()
+if (ENGINE_ENABLE_CUDA AND GGML_CUDA_CUDNN_CONV2D)
+    target_compile_definitions(engine_model_ace_music PRIVATE GGML_CUDA_CUDNN_CONV2D=1)
+endif()
+
+audiocpp_add_model(longcat_audiodit2
+    SOURCES
+        src/models/longcat_audiodit2/assets.cpp
+        src/models/longcat_audiodit2/frontend.cpp
+        src/models/longcat_audiodit2/denoiser.cpp
+        src/models/longcat_audiodit2/session.cpp
+    INCLUDES
+        engine/models/longcat_audiodit2/loader.h
+    LOADERS
+        engine::models::longcat_audiodit2::make_longcat_audiodit2_loader
+)
+
+audiocpp_add_model(libra_tts
+    SOURCES
+        src/community_models/libra_tts/codec.cpp
+        src/community_models/libra_tts/english_pronunciation.cpp
+        src/community_models/libra_tts/japanese_readings.cpp
+        src/community_models/libra_tts/talker.cpp
+        src/community_models/libra_tts/session.cpp
+    INCLUDES
+        engine/community_models/libra_tts/loader.h
+    LOADERS
+        engine::community_models::libra_tts::make_libra_tts_loader
+    OBJECT_LIBRARIES utf8proc_vendor)
+
+if (MSVC)
+    target_compile_options(engine_model_libra_tts PRIVATE /utf-8)
+endif()
+
 audiocpp_add_model(qwen3_tts
     SOURCES
         src/models/qwen3_tts/assets.cpp
@@ -2489,8 +2932,6 @@ audiocpp_add_model(vieneu_v3_turbo
     SOURCES
         src/community_models/vieneu_v3_turbo/assets.cpp
         src/community_models/vieneu_v3_turbo/tokenizer_text.cpp
-        src/community_models/vieneu_v3_turbo/tokenizer_speech_encoder.cpp
-        src/community_models/vieneu_v3_turbo/tokenizer_speech_decoder.cpp
         src/community_models/vieneu_v3_turbo/speaker_encoder.cpp
         src/community_models/vieneu_v3_turbo/talker.cpp
         src/community_models/vieneu_v3_turbo/prompt_tts_voice_clone.cpp
@@ -2886,13 +3327,11 @@ audiocpp_add_model(rvc
 audiocpp_add_model(chatterbox
     SOURCES
         src/models/chatterbox/assets.cpp
-        src/models/chatterbox/campplus_encoder_impl.cpp
         src/models/chatterbox/audio_features.cpp
         src/models/chatterbox/audio_processing.cpp
         src/models/chatterbox/component_weights.cpp
         src/models/chatterbox/conditionals.cpp
         src/models/chatterbox/loader.cpp
-        src/models/chatterbox/s3_tokenizer_impl.cpp
         src/models/chatterbox/session.cpp
         src/models/chatterbox/t3_component.cpp
         src/models/chatterbox/t3_weights.cpp
@@ -2902,6 +3341,8 @@ audiocpp_add_model(chatterbox
         src/models/chatterbox/voice_encoder_impl.cpp
     INCLUDES
         engine/models/chatterbox/loader.h
+    OBJECT_LIBRARIES
+        utf8proc_vendor
     LOADERS
         engine::models::chatterbox::make_chatterbox_loader
 )
@@ -2975,6 +3416,33 @@ audiocpp_add_model(soulx_singer
     LOADERS engine::models::soulx_singer::make_soulx_singer_loader
 )
 
+audiocpp_add_model(musicgen
+    SOURCES
+        src/community_models/musicgen/assets.cpp
+        src/community_models/musicgen/codec.cpp
+        src/community_models/musicgen/pipeline.cpp
+        src/community_models/musicgen/session.cpp
+    INCLUDES
+        engine/community_models/musicgen/pipeline.h
+    LOADERS
+        engine::community_models::musicgen::make_musicgen_loader
+)
+
+audiocpp_add_model(pokka_tts
+    SOURCES
+        src/community_models/pokka_tts/assets.cpp
+        src/community_models/pokka_tts/chunking.cpp
+        src/community_models/pokka_tts/flow_lm.cpp
+        src/community_models/pokka_tts/frontend.cpp
+        src/community_models/pokka_tts/pipeline.cpp
+        src/community_models/pokka_tts/session.cpp
+        src/community_models/pokka_tts/vocoder.cpp
+    INCLUDES
+        engine/community_models/pokka_tts/session.h
+    LOADERS
+        engine::community_models::pokka_tts::make_pokka_tts_loader
+)
+
 audiocpp_add_model(soprano_tts
     SOURCES
         src/community_models/soprano_tts/assets.cpp
@@ -3015,7 +3483,6 @@ audiocpp_add_model(m5_tts
 audiocpp_add_model(mira_tts
     SOURCES
         src/community_models/mira_tts/assets.cpp
-        src/community_models/mira_tts/decoder.cpp
         src/community_models/mira_tts/generator.cpp
         src/community_models/mira_tts/processor.cpp
         src/community_models/mira_tts/prompt.cpp
@@ -3039,6 +3506,18 @@ audiocpp_add_model(magenta_realtime_2
     LOADERS
         engine::models::magenta_realtime_2::make_magenta_realtime_2_loader
 )
+
+audiocpp_add_model(magenta_realtime_3
+    SOURCES
+        src/models/magenta_realtime_3/assets.cpp
+        src/models/magenta_realtime_3/runtime.cpp
+        src/models/magenta_realtime_3/session.cpp
+    INCLUDES
+        engine/models/magenta_realtime_3/session.h
+    LOADERS
+        engine::models::magenta_realtime_3::make_magenta_realtime_3_loader
+)
+
 
 audiocpp_add_model(midashenglm_gen
     SOURCES
@@ -3129,6 +3608,18 @@ audiocpp_add_model(fireredtts3
         engine/models/fireredtts3/tokenizer_text.h
     LOADERS
         engine::models::fireredtts3::make_fireredtts3_loader
+)
+
+audiocpp_add_model(qwen_audio_jev
+    SOURCES
+        src/models/qwen_audio_jev/assets.cpp
+        src/models/qwen_audio_jev/audio_encoder.cpp
+        src/models/qwen_audio_jev/pipeline.cpp
+        src/models/qwen_audio_jev/session.cpp
+    INCLUDES
+        engine/models/qwen_audio_jev/session.h
+    LOADERS
+        engine::models::qwen_audio_jev::make_qwen_audio_jev_loader
 )
 
 audiocpp_add_model(firered_audio
@@ -3244,7 +3735,6 @@ audiocpp_add_model(lfm2_audio
         src/community_models/lfm2_audio/tts.cpp
         src/community_models/lfm2_audio/interleaved.cpp
         src/community_models/lfm2_audio/session.cpp
-        src/community_models/lfm2_audio/weight_stores.cpp
     INCLUDES
         engine/community_models/lfm2_audio/session.h
     LOADERS
@@ -3349,7 +3839,8 @@ set(AUDIOCPP_RUNTIME_OBJECTS
 if (ENGINE_ENABLE_NEON)
     list(APPEND AUDIOCPP_RUNTIME_OBJECTS $<TARGET_OBJECTS:engine_neon>)
 endif()
-set(AUDIOCPP_MODEL_OBJECT_LIBRARIES "")
+# Unicode normalization is a framework dependency, independent of selected models.
+set(AUDIOCPP_MODEL_OBJECT_LIBRARIES utf8proc_vendor)
 foreach(model_name IN LISTS AUDIOCPP_LINKED_MODELS)
     list(APPEND AUDIOCPP_RUNTIME_OBJECTS $<TARGET_OBJECTS:engine_model_${model_name}>)
     list(APPEND AUDIOCPP_MODEL_OBJECT_LIBRARIES ${AUDIOCPP_MODEL_${model_name}_OBJECT_LIBRARIES})
@@ -3358,6 +3849,14 @@ list(REMOVE_DUPLICATES AUDIOCPP_MODEL_OBJECT_LIBRARIES)
 foreach(object_library IN LISTS AUDIOCPP_MODEL_OBJECT_LIBRARIES)
     list(APPEND AUDIOCPP_RUNTIME_OBJECTS $<TARGET_OBJECTS:${object_library}>)
 endforeach()
+
+if (kokoro_tts IN_LIST AUDIOCPP_LINKED_MODELS OR kitten_tts IN_LIST AUDIOCPP_LINKED_MODELS)
+    target_sources(engine_core PRIVATE src/framework/modules/speech_decoders/styletts2_runtime.cpp)
+endif()
+
+if (piper_tts IN_LIST AUDIOCPP_LINKED_MODELS OR inflect_v2 IN_LIST AUDIOCPP_LINKED_MODELS)
+    target_sources(engine_core PRIVATE src/framework/modules/speech_decoders/vits_runtime.cpp)
+endif()
 
 message(STATUS "audio.cpp model composite: ${AUDIOCPP_MODEL_SET} selected [${AUDIOCPP_ENABLED_MODELS}] linked [${AUDIOCPP_LINKED_MODELS}]")
 add_library(engine_runtime STATIC
@@ -3787,6 +4286,16 @@ configure_file(
     @ONLY
 )
 
+# Embed the source contract directly, without a runtime file dependency.
+set(AUDIOCPP_SERVER_CONTRACT "${CMAKE_CURRENT_SOURCE_DIR}/app/server/server_contract.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${AUDIOCPP_SERVER_CONTRACT}")
+file(READ "${AUDIOCPP_SERVER_CONTRACT}" AUDIOCPP_OPENAPI_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," AUDIOCPP_OPENAPI_BYTES "${AUDIOCPP_OPENAPI_HEX}")
+file(GENERATE
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/audiocpp_openapi.h"
+    CONTENT "#pragma once\nnamespace minitts::server {\ninline constexpr unsigned char kAudioCppOpenApiJson[] = {${AUDIOCPP_OPENAPI_BYTES}};\n}\n"
+)
+
 set(AUDIOCPP_DEMO_VOICE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/webui/native/demo_voices")
 macro(audiocpp_embed_demo_voice_file INPUT_FILE OUTPUT_VARIABLE)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${INPUT_FILE}")
@@ -3893,6 +4402,9 @@ if (ENGINE_BUILD_TESTS OR ENGINE_BUILD_EXTENDED_TESTS OR ENGINE_BUILD_MODEL_TEST
         add_engine_test_target(${target} ${source})
         target_include_directories(${target} PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/unittests")
+        if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND AUDIOCPP_BUILD_BACKENDS STREQUAL "cpu")
+            target_compile_definitions(${target} PRIVATE AUDIOCPP_TEST_MACOS_CPU_ONLY)
+        endif()
         add_test(NAME ${target} COMMAND ${target} ${ARGN})
     endfunction()
 

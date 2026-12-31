@@ -46,11 +46,15 @@ public:
         constexpr size_t chunk_samples = 96 * 16000;
         for (size_t offset = 0; offset < samples.size(); offset += chunk_samples) {
             const size_t count = std::min(chunk_samples, samples.size() - offset);
+            // A remainder too short for two mel frames is entirely prepare_audio's tail padding.
+            if (count < 240) break;
             std::vector<float> padded(count + 320, 0.0f);
             std::copy_n(samples.begin() + offset, count, padded.begin() + 160);
             modules::Wav2Vec2BertEncoderInput features;
             const auto frontend_ms = debug::measure_ms([&] {
-                features = extract_features(padded, execution_context().config().threads);
+                // Sidon scales PCM before the filter bank and pads odd frames with ones.
+                features = modules::extract_wav2vec2_bert_features(
+                    padded, execution_context().config().threads, {true, 1e-7, 1.0f});
             });
             modules::Wav2Vec2BertEncoderOutput hidden;
             const auto encoder_ms = debug::measure_ms([&] { hidden = runtime_.encode(features); });

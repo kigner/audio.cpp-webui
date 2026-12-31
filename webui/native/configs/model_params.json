@@ -1,4 +1,360 @@
 {
+  "tinyasr": [
+    {"name":"num_beams","type":"number","label":"Beam count","default":4,"minimum":1,"maximum":16,"step":1},
+    {"name":"return_timestamps","type":"bool","label":"Word timestamps","default":false}
+  ],
+  "voxtream3": [
+    {"name":"temperature","type":"number","label":"Temperature","default":0.9,"minimum":0,"step":0.05},
+    {"name":"top_k","type":"number","label":"Top K","default":50,"minimum":1,"step":1},
+    {"name":"top_p","type":"number","label":"Top P","default":0.9,"minimum":0,"maximum":1,"step":0.05},
+    {"name":"guidance_scale","type":"number","label":"Guidance scale","default":2,"minimum":0,"step":0.1},
+    {"name":"acoustic_guidance_scale","type":"number","label":"Acoustic guidance scale","default":2,"minimum":0,"step":0.1},
+    {"name":"mog_guidance_scale","type":"number","label":"MoG guidance scale","default":2,"minimum":0,"step":0.1},
+    {"name":"duration_sec","type":"number","label":"Maximum audio duration (seconds)","default":300,"minimum":0,"maximum":300,"step":1},
+    {"name":"speaking_rate","type":"number","label":"Speaking rate (syllables per second)","info":"Use zero for natural timing.","default":0,"minimum":0,"step":0.1},
+    {"name":"normalize_reference","type":"bool","label":"Normalize reference","default":true}
+  ],
+  "deformer": [
+    {"name":"audio_chunk_overlap_sec","type":"number","label":"Window overlap (seconds)","minimum":0,"maximum":3.9,"step":0.1,"default":2}
+  ],
+  "overtone": [
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Window duration (seconds)","minimum":0.5,"maximum":30,"step":0.01,"default":2.72},
+    {"name":"audio_chunk_overlap_sec","type":"number","label":"Window overlap (seconds)","minimum":0,"step":0.01,"placeholder":"25% of window duration","info":"Must be shorter than the window."},
+    {"name":"steps","type":"number","label":"Steps","minimum":1,"maximum":16,"step":1,"default":2},
+    {"name":"solver","type":"choice","label":"Solver","choices":["euler","midpoint"],"default":"euler"}
+  ],
+  "irodori_tts_v5": [
+    {"name":"num_inference_steps","type":"number","label":"Sampling steps","minimum":1,"step":1,"placeholder":"RF 40 or MeanFlow 4"},
+    {"name":"duration_sec","type":"number","label":"Target duration (seconds)","minimum":0,"step":0.1,"placeholder":"Predicted from text"},
+    {"name":"duration_scale","type":"number","label":"Predicted duration multiplier","minimum":0.01,"step":0.01,"default":1},
+    {"name":"guidance_scale","type":"number","label":"Guidance scale","minimum":0,"step":0.1,"placeholder":"Use individual scales","info":"Overrides all guidance scales. Set to zero to disable guidance."},
+    {"name":"trim_tail","type":"bool","label":"Trim trailing silence","default":true},
+    {"name":"stream_frames_per_event","type":"number","label":"Frames per streaming event","minimum":1,"step":1,"default":12,"info":"Streaming only. Each frame is 40 ms."},
+    {"name":"mem_saver","type":"bool","label":"Memory saver","default":true,"scope":"session","session_option":"irodori_tts_v5.mem_saver","info":"Release graphs between stages. Reload after changing."},
+    {"name":"style_instruct","type":"text","label":"Style caption"}
+  ],
+  "fish_realtime": [
+    {"name":"moe_cpu_expert_layers","type":"number","scope":"session","session_option":"moe_cpu_expert_layers","label":"CPU expert layers","minimum":0,"step":1,"info":"Move routed experts for the first N layers to RAM."},
+    {"name": "system_prompt", "type": "text", "label": "System prompt", "info": "Optional system message."},
+    {"name": "instruct", "type": "text", "label": "Instruct", "info": "Instruction before the user's audio."},
+    {"name": "enable_thinking", "type": "bool", "label": "Enable thinking", "info": "Allow reasoning before the reply.", "default": true},
+    {"name": "max_tokens", "type": "number", "label": "Max tokens", "info": "Generation budget including reasoning.", "default": 512, "minimum": 1, "maximum": 2048},
+    {"name": "temperature", "type": "number", "label": "Temperature", "info": "Sampling temperature. Zero selects greedy decoding.", "default": 0.6, "minimum": 0, "maximum": 2, "step": 0.05},
+    {"name": "top_p", "type": "number", "label": "Top p", "info": "Cumulative probability cutoff.", "default": 0.9, "minimum": 0, "maximum": 1, "step": 0.05},
+    {"name": "top_k", "type": "number", "label": "Top k", "info": "Candidate count. Zero disables the cutoff.", "default": 30, "minimum": 0},
+    {"name": "seed", "type": "number", "label": "Seed", "info": "Sampling seed.", "minimum": 0, "maximum": 4294967295}
+  ],
+  "fish_atd": [
+    {"name": "playing", "type": "bool", "label": "Playing", "info": "Assistant playback state for the input audio.", "default": false},
+    {"name": "reply_spans", "type": "text", "label": "Reply spans", "info": "JSON list of assistant playback intervals in seconds, e.g. [[2.0,5.5]]."},
+    {"name": "soft_reset_chunks", "type": "number", "label": "Soft reset chunks", "info": "Allow a context reset at a quiet turn boundary after this many chunks.", "default": 906, "minimum": 1, "maximum": 1999},
+    {"name": "hard_reset_chunks", "type": "number", "label": "Hard reset chunks", "info": "Reset the model context after this many chunks, including preroll.", "default": 2000, "minimum": 2, "maximum": 2000},
+    {"name": "preroll_chunks", "type": "number", "label": "Preroll chunks", "info": "Leading 320 ms silence chunks used to prime the decoder.", "default": 4, "minimum": 0, "maximum": 32}
+  ],
+  "dbs": [
+    {"name": "exec_plan", "type": "text", "label": "Execution plan JSON", "scope": "session", "session_option": "dbs.exec_plan", "info": "Set lstm.impl to ggml or cudnn. CUDA automatically uses cuDNN when available; explicit cudnn requires a compatible build.", "default": "{}"}
+  ],
+  "haru": [
+    {"name": "system_prompt", "type": "text", "label": "System prompt", "lines": 3},
+    {"name": "speak_first", "type": "bool", "label": "Speak first", "default": false},
+    {"name": "temperature", "type": "number", "label": "Temperature", "minimum": 0, "default": 0.7},
+    {"name": "top_k", "type": "number", "label": "Top k", "minimum": 0, "step": 1, "default": 25},
+    {"name": "top_p", "type": "number", "label": "Top p", "minimum": 0.01, "maximum": 1, "default": 1},
+    {"name": "guidance_scale", "type": "number", "label": "Guidance scale", "minimum": 1, "maximum": 2, "default": 1.5},
+    {"name": "eop_bias", "type": "number", "label": "Eop bias", "default": 0},
+    {"name": "max_frames", "type": "number", "label": "Max frames", "minimum": 1, "step": 1, "default": 27000},
+    {"name": "weight_type", "type": "choice", "label": "Weight type", "scope": "session", "session_option": "haru.weight_type", "choices": ["native", "f32", "f16"], "info": "Native preserves checkpoint precision. Haru 122B IQ requires Native.", "default": "native"}
+  ],
+  "longcat_audiodit2": [
+    {"name": "text_normalization", "type": "bool", "label": "Text normalization", "default": true},
+    {"name": "text_normalization_language", "type": "choice", "label": "Text normalization language", "choices": ["auto", "en", "zh"], "default": "auto"},
+    {"name": "duration_sec", "type": "number", "label": "Duration sec", "minimum": 0.1, "maximum": 60, "info": "Optional duration per text chunk; otherwise estimated from the text."},
+    {"name": "text_chunk_size", "type": "number", "label": "Text chunk size", "minimum": 1, "step": 1, "default": 200},
+    {"name": "text_chunk_mode", "type": "choice", "label": "Text chunk mode", "choices": ["word_budget", "default", "tag_aware", "endline"], "default": "word_budget"},
+    {"name": "weight_type", "type": "choice", "label": "Weight type", "scope": "session", "session_option": "longcat_audiodit2.weight_type", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Weight storage precision.", "default": "native"}
+  ],
+  "magenta_realtime_3": [
+    {"name": "temperature", "type": "number", "label": "Temperature", "minimum": 0, "default": 1},
+    {"name": "top_k", "type": "number", "label": "Top k", "minimum": 0, "maximum": 1024, "step": 1, "default": 30},
+    {"name": "guidance_scale", "type": "number", "label": "Guidance scale", "minimum": -1, "maximum": 4, "default": 1.4},
+    {"name": "use_mapper", "type": "bool", "label": "Use mapper", "default": true},
+    {"name": "audio_guidance_scale", "type": "number", "label": "Audio guidance scale", "minimum": 0, "maximum": 2, "default": 0.6},
+    {"name": "role_guidance_scale", "type": "number", "label": "Role guidance scale", "minimum": -1, "maximum": 4, "default": 3.6},
+    {"name": "target_role", "type": "choice", "label": "Target role", "choices": ["masked", "bass", "drums", "other", "bass+drums", "bass+other", "drums+other", "bass+drums+other"], "default": "masked"},
+    {"name": "style_rvq_levels", "type": "number", "label": "Style rvq levels", "minimum": 0, "maximum": 12, "step": 1, "default": 6},
+    {"name": "weight_type", "type": "choice", "label": "Weight type", "scope": "session", "session_option": "magenta_realtime_3.weight_type", "choices": ["native", "f32", "f16", "bf16", "q8_0", "q4_k"], "info": "Weight storage precision.", "default": "native"}
+  ],
+  "ditto": [
+    {"name": "num_inference_steps", "type": "number", "label": "Num inference steps", "info": "DDIM denoising steps.", "default": 50, "minimum": 1, "maximum": 1000, "step": 1},
+    {"name": "guidance_scale", "type": "number", "label": "Guidance scale", "info": "Classifier-free motion guidance.", "default": 2.0, "minimum": 0},
+    {"name": "emotion_id", "type": "number", "label": "Emotion id", "info": "Optional emotion override; otherwise retain checkpoint conditioning.", "minimum": 0, "maximum": 7, "step": 1},
+    {"name": "conditioning", "type": "choice", "label": "Conditioning", "info": "Reference shape and eye conditioning.", "default": "checkpoint", "choices": ["checkpoint", "source"]},
+    {"name": "relative_motion", "type": "bool", "label": "Relative motion", "info": "Apply driving motion relative to the first generated frame.", "default": true},
+    {"name": "drive_eyes", "type": "choice", "label": "Eye motion (blank = automatic)", "info": "Animate eye motion; defaults on for images and off for videos.", "choices": ["", "true", "false"]},
+    {"name": "paste_back", "type": "bool", "label": "Paste back", "info": "Composite the animated crop into the source image or video.", "default": true},
+    {"name": "crop_mode", "type": "choice", "label": "Crop mode", "info": "Detect and align a face, or use an aligned 512-pixel portrait.", "default": "auto", "choices": ["auto", "aligned"]},
+    {"name": "fade_in_duration_sec", "type": "number", "label": "Fade in duration sec", "info": "Expression fade-in duration.", "default": 0, "minimum": 0},
+    {"name": "fade_out_duration_sec", "type": "number", "label": "Fade out duration sec", "info": "Expression fade-out duration.", "default": 0, "minimum": 0},
+    {"name": "renderer_implicit_gemm", "type": "bool", "label": "Renderer implicit GEMM", "scope": "session", "session_option": "ditto.renderer_implicit_gemm", "default": true, "info": "Applies only to eligible CUDA GGML convolutions with F16 weights. Reload after changing."},
+    {"name": "exec_plan", "type": "text", "label": "Execution plan JSON", "scope": "session", "session_option": "ditto.exec_plan", "default": "{}", "info": "Choose ggml or cudnn (CUDA) for the renderer. Reload after changing."}
+  ],
+  "talkinghead": [
+    {"name": "emotion", "type": "choice", "label": "Emotion (blank = checkpoint)", "info": "Optional emotion override; otherwise retain checkpoint conditioning.", "choices": ["", "angry", "disgust", "fear", "happy", "neutral", "sad", "surprise", "contempt"]},
+    {"name": "conditioning", "type": "choice", "label": "Conditioning", "info": "Reference shape and eye conditioning.", "default": "checkpoint", "choices": ["checkpoint", "source"]},
+    {"name": "relative_motion", "type": "bool", "label": "Relative motion", "info": "Apply driving motion relative to the first generated frame.", "default": true},
+    {"name": "drive_eyes", "type": "choice", "label": "Eye motion (blank = automatic)", "info": "Animate eye motion; defaults on for images and off for videos.", "choices": ["", "true", "false"]},
+    {"name": "paste_back", "type": "bool", "label": "Paste back", "info": "Composite the animated crop into the source image or video.", "default": true},
+    {"name": "crop_mode", "type": "choice", "label": "Crop mode", "info": "Detect and align a face, or use an aligned 512-pixel portrait.", "default": "auto", "choices": ["auto", "aligned"]},
+    {"name": "fade_in_duration_sec", "type": "number", "label": "Fade in duration sec", "info": "Expression fade-in duration.", "default": 0, "minimum": 0},
+    {"name": "fade_out_duration_sec", "type": "number", "label": "Fade out duration sec", "info": "Expression fade-out duration.", "default": 0, "minimum": 0},
+    {"name": "head_motion", "type": "number", "label": "Head motion", "info": "Head movement strength around the source pose; defaults to one for photos and zero for videos.", "minimum": 0},
+    {"name": "renderer_implicit_gemm", "type": "bool", "label": "Renderer implicit GEMM", "scope": "session", "session_option": "talkinghead.renderer_implicit_gemm", "default": true, "info": "Applies only to eligible CUDA GGML convolutions with F16 weights. Reload after changing."},
+    {"name": "exec_plan", "type": "text", "label": "Execution plan JSON", "scope": "session", "session_option": "talkinghead.exec_plan", "default": "{}", "info": "Choose ggml, cudnn (CUDA), or ane (Metal) for the renderer. Reload after changing."}
+  ],
+  "kale_tts": [
+    {"name": "speed", "type": "number", "label": "Speed", "info": "Speech speed multiplier; 1.0 is each voice's own pace.", "default": 1.0, "minimum": 0.25, "maximum": 4.0}
+  ],
+
+  "voxmel_tts": [
+    {"name": "guidance_scale", "type": "number", "label": "Text guidance", "default": 3.5, "minimum": 0, "step": 0.1},
+    {"name": "speaker_guidance_scale", "type": "number", "label": "Speaker guidance", "default": 3, "minimum": 0, "step": 0.1},
+    {"name": "num_inference_steps", "type": "number", "label": "Inference steps", "default": 32, "minimum": 1, "maximum": 256, "step": 1},
+    {"name": "max_duration_sec", "type": "number", "label": "Maximum chunk duration (seconds)", "default": 30, "minimum": 0.3, "step": 0.1}
+  ],
+  "tiny_voca": [
+    {"name": "speed", "type": "number", "label": "Speaking speed", "default": 1, "minimum": 0.25, "maximum": 4, "step": 0.05},
+    {"name": "semitone_shift", "type": "number", "label": "Pitch shift (semitones)", "default": 0, "minimum": -24, "maximum": 24, "step": 1},
+    {"name": "pitch_range", "type": "number", "label": "Pitch range", "default": 1, "minimum": 0, "maximum": 3, "step": 0.1}
+  ],
+  "soulx-singer-svs": [
+    {"name": "num_steps", "type": "number", "label": "Denoising steps", "default": 32, "minimum": 1, "step": 1},
+    {"name": "guidance_scale", "type": "number", "label": "Guidance scale", "default": 3, "minimum": 0, "step": 0.1},
+    {"name": "control", "type": "choice", "label": "Melody control", "default": "melody", "choices": ["melody", "score"]}
+  ],
+  "soulx-singer-svc": [
+    {"name": "num_steps", "type": "number", "label": "Denoising steps", "default": 32, "minimum": 1, "step": 1},
+    {"name": "guidance_scale", "type": "number", "label": "Guidance scale", "default": 3, "minimum": 0, "step": 0.1},
+    {"name": "pitch_shift", "type": "number", "label": "Pitch shift (semitones)", "default": 0, "minimum": -24, "maximum": 24, "step": 1},
+    {"name": "auto_pitch_shift", "type": "bool", "label": "Match reference pitch", "default": false},
+    {"name": "seed", "type": "number", "label": "Seed", "default": 2026, "minimum": -1, "step": 1}
+  ],
+  "rosvot": [
+    {"name": "output_format", "type": "choice", "label": "Output format", "default": "midi", "choices": ["midi", "json"]},
+    {"name": "note_boundary_threshold", "type": "number", "label": "Note boundary threshold", "default": 0.85, "minimum": 0, "maximum": 1, "step": 0.01},
+    {"name": "word_boundary_threshold", "type": "number", "label": "Word boundary threshold", "default": 0.5, "minimum": 0, "maximum": 1, "step": 0.01},
+    {"name": "word_durations_file", "type": "text", "label": "Word durations JSON path", "info": "Optional server-side file containing word durations in seconds."}
+  ],
+  "gigaedge_tts": [
+    {"name": "speed", "type": "number", "label": "Speed", "default": 1, "minimum": 0.25, "maximum": 4, "step": 0.05},
+    {"name": "gain_db", "type": "number", "label": "Gain (dB)", "default": 0, "minimum": -60, "maximum": 40, "step": 1},
+    {"name": "conv1d_direct", "type": "choice", "label": "CPU convolution", "scope": "session", "session_option": "gigaedge_tts.conv1d_direct", "default": "auto", "choices": ["auto", "off", "scalar", "avx2", "avx512"]}
+  ],
+  "reverb": [
+    {"name": "speed", "type": "number", "label": "Speed", "default": 1, "minimum": 0.1, "step": 0.1}
+  ],
+  "yingmusic_singer_plus": [
+    {"name": "num_inference_steps", "type": "number", "label": "Sampling steps", "default": 32, "minimum": 1, "step": 1},
+    {"name": "guidance_scale", "type": "number", "label": "Guidance scale", "default": 3, "minimum": 0, "step": 0.1},
+    {"name": "lyric_alignment", "type": "choice", "label": "Lyric placement", "default": "sentence_level", "choices": ["sentence_level", "put_to_front"]}
+  ],
+  "libra_tts": [
+    {"name": "language", "type": "choice", "label": "Language", "default": "auto", "choices": ["auto", "en", "zh", "ja", "ko", "de", "fr", "es", "it", "pt", "ru", "ar", "hi", "pa", "bn", "ur", "id"]},
+    {"name": "style", "type": "choice", "label": "Style", "choices": ["", "warm", "cheerful", "excited", "sad", "frightened", "calm", "serious", "wry", "tender", "whispering", "dramatic", "documentary"]},
+    {"name": "pace", "type": "choice", "label": "Pace", "info": "Select a speaking style before setting a pace.", "choices": ["", "slow", "fast"]}
+  ],
+  "m5_tts": [
+    {"name": "temperature", "type": "number", "label": "Temperature", "info": "Audio-token sampling temperature.", "default": 0.9, "minimum": 0, "step": 0.1},
+    {"name": "top_k", "type": "number", "label": "Top k", "info": "Top-k audio-token sampling cutoff.", "default": 10, "minimum": 1, "step": 1},
+    {"name": "instruct", "type": "text", "label": "Instruction", "info": "Checkpoint caption conditioning."},
+    {"name": "attention", "type": "choice", "label": "Attention", "info": "Shared attention implementation.", "scope": "session", "session_option": "m5_tts.attention", "default": "auto", "choices": ["auto", "flash", "eager"]}
+  ],
+  "zonos2": [
+    {"name":"temperature","type":"number","label":"Temperature","info":"Sampling temperature; 0 decodes greedily.","default":1.15,"minimum":0,"step":0.1},
+    {"name":"top_k","type":"number","label":"Top k","info":"Top-k candidates per codebook (ties at the threshold are kept).","default":106,"minimum":1,"step":1},
+    {"name":"top_p","type":"number","label":"Top p","info":"Nucleus probability per codebook; 0 disables it.","default":0.0,"minimum":0,"maximum":1,"step":0.1},
+    {"name":"min_p","type":"number","label":"Min p","info":"Drops candidates below min_p times the most likely one.","default":0.18,"minimum":0,"maximum":1,"step":0.1},
+    {"name":"repetition_penalty","type":"number","label":"Repetition penalty","info":"Penalty on codes seen in the repetition window, applied once per distinct code.","default":1.2,"minimum":1,"step":0.1},
+    {"name":"repetition_window","type":"number","label":"Repetition window","info":"Generated frames of per-codebook history the repetition penalty looks at; 0 disables it.","default":50,"minimum":0,"step":1},
+    {"name":"repetition_codebooks","type":"number","label":"Repetition codebooks","info":"Leading codebooks the repetition penalty applies to; -1 applies it to all nine.","default":8,"minimum":-1,"maximum":9,"step":1},
+    {"name":"clean_speaker_background","type":"bool","label":"Clean speaker background","info":"Mark the reference as clean instead of noisy (a prompt marker row; cloning only).","default":false},
+    {"name":"accurate_mode","type":"bool","label":"Accurate mode","info":"Add the accurate-mode marker row (on) or leave it out for expressive delivery (off); cloning only.","default":true},
+    {"name":"speaking_rate_bucket","type":"number","label":"Speaking rate bucket","info":"Adds a speaking-rate conditioning row with this bucket; omitted = no rate row.","minimum":0,"maximum":7,"step":1},
+    {"name":"quality_buckets","type":"text","label":"Quality buckets","info":"Comma list of feature:bucket quality rows over lufs (0-11), estimated_snr (0-11), max_pause (0-11), estimated_bandlimit_hz (0-7), leading_silence_s (0-7) and trailing_silence_s (0-7); none disables every quality row.","default":"trailing_silence_s:3"},
+    {"name":"fade_out_ms","type":"number","label":"Fade out ms","info":"Cosine fade over the last N milliseconds of the output.","default":0.0,"minimum":0,"maximum":2000,"step":0.1},
+    {"name":"encoder_backend","type":"choice","label":"Encoder backend","info":"Backend for the speaker encoder: cpu, or the session backend (same).","scope":"session","session_option":"zonos2.encoder_backend","default":"cpu","choices":["cpu","same"]},
+    {"name":"voice_cache_slots","type":"number","label":"Voice cache slots","info":"LRU slots for computed speaker embeddings per reference clip; 0 disables caching.","scope":"session","session_option":"zonos2.voice_cache_slots","default":4,"minimum":0,"step":1},
+    {"name":"stream_chunk_frames","type":"number","label":"Stream chunk frames","info":"Maximum frames per streamed decoder chunk.","scope":"session","session_option":"zonos2.stream_chunk_frames","default":40,"minimum":1,"maximum":256,"step":1},
+    {"name":"stream_context_frames","type":"number","label":"Stream context frames","info":"DAC context frames on each side of a streamed chunk; 16 or more is seam-free.","scope":"session","session_option":"zonos2.stream_context_frames","default":24,"minimum":16,"maximum":64,"step":1},
+    {"name":"disk_experts","type":"bool","label":"Disk experts","info":"Keep the routed expert banks in the GGUF/host memory and stage the selected experts through a bounded per-layer cache on the compute backend.","scope":"session","session_option":"zonos2.disk_experts","default":false},
+    {"name":"pin_experts","type":"bool","label":"Pin experts","info":"With disk_experts, hold the full expert banks in pinned host memory for direct uploads.","scope":"session","session_option":"zonos2.pin_experts","default":false},
+    {"name":"expert_cache_size","type":"number","label":"Expert cache size","info":"Expert slots per MoE layer with disk_experts; at least twice the largest routed top-k.","scope":"session","session_option":"zonos2.expert_cache_size","default":8,"minimum":4,"maximum":16,"step":1},
+    {"name":"disk_expert_read_threads","type":"number","label":"Disk expert read threads","info":"Host workers copying selected experts with disk_experts and without pin_experts.","scope":"session","session_option":"zonos2.disk_expert_read_threads","default":1,"minimum":1,"maximum":64,"step":1}
+  ],
+  "zonos3_small": [
+    {"name":"language","type":"text","label":"Language","info":"TTS text normalizer (en_us, en_gb, fr_fr, de, es, it, pt_br, ja, cmn, ko; aliases en, fr, pt, zh); auto reads the text as typed.","default":"auto"},
+    {"name":"temperature","type":"number","label":"Temperature","info":"Sampling temperature; 0 decodes greedily.","default":0.75,"minimum":0,"step":0.05},
+    {"name":"top_k","type":"number","label":"Top k","info":"Candidates per codebook, capped at 128; 0 = no limit.","default":80,"minimum":0,"step":1},
+    {"name":"top_p","type":"number","label":"Top p","info":"Nucleus probability (mass before each candidate).","default":0.69,"minimum":0,"maximum":1,"step":0.01},
+    {"name":"repetition_penalty","type":"number","label":"Repetition penalty","info":"Penalty on codes of codebooks 0-5 seen in the last 96 frames.","default":2.4,"minimum":1,"step":0.1},
+    {"name":"instruction","type":"text","label":"Instruction","info":"Free text in the system turn describing the speaking style."},
+    {"name":"pauses","type":"bool","label":"Pauses","info":"Pause only at [pause:x] tags.","default":false},
+    {"name":"reference_text","type":"text","label":"Reference text","info":"Transcript of the reference clip (optional)."},
+    {"name":"text_chunk_size","type":"number","label":"Text chunk size","info":"Maximum code points per long-form chunk.","default":1000,"minimum":1,"step":1},
+    {"name":"exec_plan","type":"text","label":"Execution plan JSON","info":"Place the wave encoder and reference compressor, e.g. {\"wave_encoder\":{\"backend\":\"cuda\"},\"refcomp\":{\"backend\":\"cuda\"}}. Both run on the CPU by default. Reload after changing.","scope":"session","session_option":"zonos3_small.exec_plan","default":"{}"},
+    {"name":"voice_cache_slots","type":"number","label":"Voice cache slots","info":"Clips whose wave-encoder latents a session keeps; 0 disables the cache.","scope":"session","session_option":"zonos3_small.voice_cache_slots","default":4,"minimum":0,"step":1},
+    {"name":"stream_chunk_frames","type":"number","label":"Stream chunk frames","info":"Maximum 15 Hz frames per streamed decoder chunk.","scope":"session","session_option":"zonos3_small.stream_chunk_frames","default":16,"minimum":1,"maximum":64,"step":1},
+    {"name":"moe_disk_experts","type":"bool","label":"Disk experts","info":"Keep the routed expert banks in the GGUF/host memory and stage the selected experts through a bounded per-layer cache on the compute backend.","scope":"session","session_option":"moe_disk_experts","default":false},
+    {"name":"moe_pin_experts","type":"bool","label":"Pin experts","info":"With disk experts, hold the full expert banks in pinned host memory for direct uploads.","scope":"session","session_option":"moe_pin_experts","default":false},
+    {"name":"moe_expert_cache_size","type":"number","label":"Expert cache size","info":"Expert slots per MoE layer with disk experts; at least twice the routed top-8.","scope":"session","session_option":"moe_expert_cache_size","default":16,"minimum":16,"maximum":256,"step":1},
+    {"name":"moe_disk_expert_read_threads","type":"number","label":"Disk expert read threads","info":"Host workers copying selected experts with disk experts and without pinned experts.","scope":"session","session_option":"moe_disk_expert_read_threads","default":1,"minimum":1,"maximum":64,"step":1}
+  ],
+  "zonos3-small-asr": [
+    {"name":"temperature","type":"number","label":"Temperature","info":"Sampling temperature; 0 decodes greedily.","default":0,"minimum":0,"step":0.05},
+    {"name":"top_k","type":"number","label":"Top k","info":"Candidates per step, capped at 128; 0 = no limit.","default":0,"minimum":0,"step":1},
+    {"name":"top_p","type":"number","label":"Top p","info":"Nucleus probability (mass before each candidate).","default":1,"minimum":0,"maximum":1,"step":0.01},
+    {"name":"instruction","type":"text","label":"Instruction","info":"Free text in the system turn describing how to transcribe."},
+    {"name":"pauses","type":"bool","label":"Pauses","info":"Mark gaps of 0.35 s or more as [pause:x].","default":false},
+    {"name":"speaker_labels","type":"bool","label":"Speaker labels","info":"Label speaker turns as [speaker:k]. Excludes pauses.","default":false},
+    {"name":"target_language","type":"text","label":"Target language","info":"Translate the speech into this language (for example French) instead of transcribing it."},
+    {"name":"exec_plan","type":"text","label":"Execution plan JSON","info":"Place the wave encoder and reference compressor, e.g. {\"wave_encoder\":{\"backend\":\"cuda\"},\"refcomp\":{\"backend\":\"cuda\"}}. Both run on the CPU by default. Reload after changing.","scope":"session","session_option":"zonos3_small.exec_plan","default":"{}"},
+    {"name":"moe_disk_experts","type":"bool","label":"Disk experts","info":"Keep the routed expert banks in the GGUF/host memory and stage the selected experts through a bounded per-layer cache on the compute backend.","scope":"session","session_option":"moe_disk_experts","default":false},
+    {"name":"moe_pin_experts","type":"bool","label":"Pin experts","info":"With disk experts, hold the full expert banks in pinned host memory for direct uploads.","scope":"session","session_option":"moe_pin_experts","default":false},
+    {"name":"moe_expert_cache_size","type":"number","label":"Expert cache size","info":"Expert slots per MoE layer with disk experts; at least twice the routed top-8.","scope":"session","session_option":"moe_expert_cache_size","default":16,"minimum":16,"maximum":256,"step":1},
+    {"name":"moe_disk_expert_read_threads","type":"number","label":"Disk expert read threads","info":"Host workers copying selected experts with disk experts and without pinned experts.","scope":"session","session_option":"moe_disk_expert_read_threads","default":1,"minimum":1,"maximum":64,"step":1}
+  ],
+  "zonos3": [
+    {"name":"language","type":"text","label":"Language","info":"Text-normalization grammar: en_us, en_gb, fr_fr, de, es, it, pt_br, ja, cmn or ko (aliases en, fr, pt, zh). The model itself takes no language input.","default":"en_us"},
+    {"name":"text_normalization","type":"bool","label":"Text normalization","info":"Rewrite numbers, symbols and abbreviations into spoken form with zyphra-textnorm. Builds without AUDIOCPP_ZONOS3_TEXTNORM only collapse line breaks.","default":true},
+    {"name":"temperature","type":"number","label":"Temperature","info":"Sampling temperature; 0 decodes greedily.","default":0.75,"minimum":0,"step":0.1},
+    {"name":"top_k","type":"number","label":"Top k","info":"Top-k candidates per codebook (ties at the threshold are kept).","default":80,"minimum":1,"step":1},
+    {"name":"top_p","type":"number","label":"Top p","info":"Nucleus probability per codebook.","default":0.69,"minimum":0,"maximum":1,"step":0.1},
+    {"name":"min_p","type":"number","label":"Min p","info":"Drops candidates below min_p times the most likely one.","default":0.0,"minimum":0,"maximum":1,"step":0.1},
+    {"name":"repetition_penalty","type":"number","label":"Repetition penalty","info":"Penalty on codes seen in the repetition window.","default":2.4,"minimum":1,"step":0.1},
+    {"name":"repetition_window","type":"number","label":"Repetition window","info":"Frames of per-codebook history the repetition penalty looks at.","default":96,"minimum":1,"step":1},
+    {"name":"repetition_codebooks","type":"number","label":"Repetition codebooks","info":"Leading codebooks the repetition penalty applies to; -1 applies it to all ten.","default":6,"minimum":-1,"maximum":10,"step":1},
+    {"name":"guidance_scale","type":"number","label":"Guidance scale","info":"Speaker classifier-free guidance; 1 disables it. Needs a speaker source.","default":1.0,"minimum":0,"step":0.1},
+    {"name":"speaker_mode","type":"choice","label":"Speaker mode","info":"How --voice-ref audio conditions the prompt: embedding (MECT-B2 speaker embedding) or reference (ZAC reference codes; needs zac-encoder.gguf and ssl-teacher.gguf).","default":"embedding","choices":["embedding","reference"]},
+    {"name":"loudness","type":"number","label":"Loudness","info":"Target loudness in LUFS, mapped to a condition bucket.","step":0.1},
+    {"name":"fmax","type":"number","label":"Fmax","info":"Target bandwidth in Hz, mapped to a condition bucket.","step":0.1},
+    {"name":"speaking_rate_bps","type":"number","label":"Speaking rate bps","info":"Target speaking rate in UTF-8 bytes per second, mapped to a condition bucket.","step":0.1},
+    {"name":"condition_buckets","type":"text","label":"Condition buckets","info":"Explicit bucket ids 'loudness,fmax,speaking_rate'; an id equal to the table's bucket count means unknown. Each entry overrides the matching value option."},
+    {"name":"silence_prefill_frames","type":"number","label":"Silence prefill frames","info":"Silence frames primed into the audio stream before generation.","default":3,"minimum":0,"maximum":30,"step":1},
+    {"name":"headroom_db","type":"number","label":"Headroom db","info":"Output attenuation in dB; defaults to the decoder's headroom_db (3).","default":3.0,"minimum":0,"maximum":24,"step":0.1},
+    {"name":"soft_limit","type":"bool","label":"Soft limit","info":"Apply the -1 dBFS tanh soft limiter after the gain.","default":true},
+    {"name":"encoder_backend","type":"choice","label":"Encoder backend","info":"Backend for the speaker encoder, ZAC encoder and SSL teacher: cpu, or the session backend (same).","scope":"session","session_option":"zonos3.encoder_backend","default":"cpu","choices":["cpu","same"]},
+    {"name":"keep_reference_encoder","type":"bool","label":"Keep reference encoder","info":"Keep the raw-reference encoder (ZAC encoder + w2v-BERT teacher, about 3.4 GiB peak RSS while encoding) loaded between requests instead of releasing it after each encode.","scope":"session","session_option":"zonos3.keep_reference_encoder","default":false},
+    {"name":"voice_cache_slots","type":"number","label":"Voice cache slots","info":"LRU slots for computed speaker embeddings and reference codes per reference clip; 0 disables caching.","scope":"session","session_option":"zonos3.voice_cache_slots","default":4,"minimum":0,"step":1},
+    {"name":"stream_chunk_frames","type":"number","label":"Stream chunk frames","info":"Maximum 15 Hz frames per streamed decoder chunk.","scope":"session","session_option":"zonos3.stream_chunk_frames","default":16,"minimum":1,"maximum":64,"step":1},
+    {"name":"disk_experts","type":"bool","label":"Disk experts","info":"Keep the routed expert banks in the GGUF/host memory and stage the selected experts through a bounded per-layer cache on the compute backend.","scope":"session","session_option":"zonos3.disk_experts","default":false},
+    {"name":"pin_experts","type":"bool","label":"Pin experts","info":"With disk_experts, hold the full expert banks in pinned host memory for direct uploads.","scope":"session","session_option":"zonos3.pin_experts","default":false},
+    {"name":"expert_cache_size","type":"number","label":"Expert cache size","info":"Expert slots per MoE layer with disk_experts; at least twice the routed top-k.","scope":"session","session_option":"zonos3.expert_cache_size","default":16,"minimum":4,"maximum":64,"step":1},
+    {"name":"disk_expert_read_threads","type":"number","label":"Disk expert read threads","info":"Host workers copying selected experts with disk_experts and without pin_experts.","scope":"session","session_option":"zonos3.disk_expert_read_threads","default":1,"minimum":1,"maximum":64,"step":1}
+  ],
+  "haas_asr": [
+    {"name":"return_timestamps","type":"bool","label":"Word timestamps","info":"Include word timestamps in the displayed response."},
+    {"name":"max_tokens","type":"number","label":"Max tokens","info":"Maximum TDT generated tokens; 0 or omitted uses the model-derived limit.","default":0,"minimum":0,"step":1},
+    {"name":"audio_chunk_mode","type":"choice","label":"Audio chunk mode","info":"Offline audio chunking mode. fixed selects overlapping long-form windows regardless of offline_mode; vad uses the configured VAD model (Silero by default) to skip silence; auto follows offline_mode. Offline input is downmixed and resampled as needed.","default":"auto","choices":["auto","fixed","vad","none"]},
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Audio chunk duration sec","info":"VAD maximum chunk duration in seconds; default 30. Fixed/long_form windows use the session setting, not this request override.","default":30,"minimum":0.001,"step":0.1},
+    {"name":"offline_mode","type":"choice","label":"Offline mode","info":"Offline encoder scheduling. full_context encodes the whole utterance, long_form uses bounded overlapping windows, and auto selects long_form beyond audio_chunk_threshold_sec.","scope":"session","session_option":"haas_asr.offline_mode","default":"full_context","choices":["full_context","long_form","auto"]},
+    {"name":"perf_mode","type":"choice","label":"Perf mode","info":"Encoder attention implementation. Default off uses the validated relative-attention path; flash_attention enables the fused implementation, which was numerically validated but slower on the tested hardware.","scope":"session","session_option":"haas_asr.perf_mode","default":"off","choices":["off","flash_attention"]}
+  ],
+  "fluid_speech": [
+    {"name":"return_timestamps","type":"bool","label":"Word timestamps","info":"Include word timestamps in the displayed response."},
+    {"name":"max_tokens","type":"number","label":"Max tokens","info":"Maximum TDT generated tokens; 0 or omitted uses the model-derived limit.","default":0,"minimum":0,"step":1},
+    {"name":"audio_chunk_mode","type":"choice","label":"Audio chunk mode","info":"Offline audio chunking mode. fixed selects overlapping long-form windows regardless of offline_mode; vad uses the configured VAD model (Silero by default) to skip silence; auto follows offline_mode. Offline input is downmixed and resampled as needed.","default":"auto","choices":["auto","fixed","vad","none"]},
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Audio chunk duration sec","info":"VAD maximum chunk duration in seconds; default 30. Fixed/long_form windows use the session setting, not this request override.","default":30,"minimum":0.001,"step":0.1},
+    {"name":"offline_mode","type":"choice","label":"Offline mode","info":"Offline encoder scheduling. full_context encodes the whole utterance, long_form uses bounded overlapping windows, and auto selects long_form beyond audio_chunk_threshold_sec.","scope":"session","session_option":"fluid_speech.offline_mode","default":"full_context","choices":["full_context","long_form","auto"]},
+    {"name":"perf_mode","type":"choice","label":"Perf mode","info":"Encoder attention implementation. Default off uses the relative-attention path validated against NeMo; flash_attention enables the fused implementation.","scope":"session","session_option":"fluid_speech.perf_mode","default":"off","choices":["off","flash_attention"]}
+  ],
+  "phonon2_asr": [
+    {"name":"return_timestamps","type":"bool","label":"Word timestamps","info":"Include word timestamps in the displayed response."},
+    {"name":"hotwords","type":"text","label":"Hotwords","info":"Optional native vocabulary bias: comma-separated terms or a JSON list; up to 25 terms.","lines":2},
+    {"name":"hotwords_score","type":"number","label":"Hotwords score","info":"Phonon-2/Bark native matching-piece logit bonus; duration scores and blank are not biased.","default":2.0,"minimum":0,"maximum":100,"step":0.1},
+    {"name":"max_tokens","type":"number","label":"Max tokens","info":"Maximum TDT generated tokens; 0 or omitted uses the model-derived limit.","default":0,"minimum":0,"step":1},
+    {"name":"audio_chunk_mode","type":"choice","label":"Audio chunk mode","info":"Offline audio chunking mode. fixed selects overlapping long-form windows regardless of offline_mode; vad uses the configured VAD model (Silero by default) to skip silence; auto follows offline_mode. Offline input is downmixed and resampled as needed.","default":"auto","choices":["auto","fixed","vad","none"]},
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Audio chunk duration sec","info":"VAD maximum chunk duration in seconds; default 30. Fixed/long_form windows use the session setting, not this request override.","default":30,"minimum":0.001,"step":0.1},
+    {"name":"offline_mode","type":"choice","label":"Offline mode","info":"Offline encoder scheduling. full_context encodes the whole utterance, long_form uses bounded overlapping windows, and auto selects long_form beyond audio_chunk_threshold_sec.","scope":"session","session_option":"phonon2_asr.offline_mode","default":"full_context","choices":["full_context","long_form","auto"]},
+    {"name":"perf_mode","type":"choice","label":"Perf mode","info":"Encoder attention implementation. Default off uses the validated relative-attention path; flash_attention enables the fused implementation, which was numerically validated but slower on the tested hardware.","scope":"session","session_option":"phonon2_asr.perf_mode","default":"off","choices":["off","flash_attention"]}
+  ],
+  "underdog_bark3": [
+    {"name":"return_timestamps","type":"bool","label":"Word timestamps","info":"Include word timestamps in the displayed response."},
+    {"name":"hotwords","type":"text","label":"Hotwords","info":"Optional native vocabulary bias: comma-separated terms or a JSON list; up to 25 terms.","lines":2},
+    {"name":"hotwords_score","type":"number","label":"Hotwords score","info":"Phonon-2/Bark native matching-piece logit bonus; duration scores and blank are not biased.","default":2.0,"minimum":0,"maximum":100,"step":0.1},
+    {"name":"max_tokens","type":"number","label":"Max tokens","info":"Maximum TDT generated tokens; 0 or omitted uses the model-derived limit.","default":0,"minimum":0,"step":1},
+    {"name":"audio_chunk_mode","type":"choice","label":"Audio chunk mode","info":"Offline audio chunking mode. fixed selects overlapping long-form windows regardless of offline_mode; vad uses the configured VAD model (Silero by default) to skip silence; auto follows offline_mode. Offline input is downmixed and resampled as needed.","default":"auto","choices":["auto","fixed","vad","none"]},
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Audio chunk duration sec","info":"VAD maximum chunk duration in seconds; default 30. Fixed/long_form windows use the session setting, not this request override.","default":30,"minimum":0.001,"step":0.1},
+    {"name":"offline_mode","type":"choice","label":"Offline mode","info":"Offline encoder scheduling. full_context encodes the whole utterance, long_form uses bounded overlapping windows, and auto selects long_form beyond audio_chunk_threshold_sec.","scope":"session","session_option":"underdog_bark3.offline_mode","default":"full_context","choices":["full_context","long_form","auto"]},
+    {"name":"perf_mode","type":"choice","label":"Perf mode","info":"Encoder attention implementation. Default off uses the validated relative-attention path; flash_attention enables the fused implementation, which was numerically validated but slower on the tested hardware.","scope":"session","session_option":"underdog_bark3.perf_mode","default":"off","choices":["off","flash_attention"]}
+  ],
+  "nemotron_transcribe": [
+    {"name":"template_name","type":"choice","label":"Task template","info":"Instruction template. Audio Q&A requires instruct or text_input. Timestamps and speakers require the default transcription template.","default":"default","choices":["default","translation","audio_qa","language_id"]},
+    {"name":"instruct","type":"text","label":"Task instruction","info":"Audio instruction or question. Replaces the template instruction; defaults to text_input when present. Chat controls and audio locators are rejected."},
+    {"name":"target_language","type":"text","label":"Target language","info":"Target language for the translation template.","default":"English"},
+    {"name":"system_prompt","type":"text","label":"System prompt","info":"Optional system message; the trained default is empty.","lines":2},
+    {"name":"return_timestamps","type":"bool","label":"Word timestamps","info":"Run the checkpoint CTC head for source-language word timestamps. Failed streams return no fabricated word rows.","default":false},
+    {"name":"diarization","type":"bool","label":"Speaker labels","info":"Request speaker-tagged transcription, CTC words and speaker activity turns. An explicit instruct must request speaker tags itself.","default":false},
+    {"name":"max_tokens","type":"number","label":"Max tokens","info":"Maximum generated response tokens. Defaults to generation_config or native duration budget max(24,ceil(6*audio_seconds)+24). Prompt and output must fit max_context.","minimum":1,"step":1},
+    {"name":"do_sample","type":"bool","label":"Do sample","info":"Sample tokens instead of greedy decoding.","default":false},
+    {"name":"temperature","type":"number","label":"Temperature","info":"Positive sampling temperature when do_sample is true.","default":1,"step":0.1},
+    {"name":"top_k","type":"number","label":"Top k","info":"Sampling candidate count; zero disables top-k filtering.","default":0,"minimum":0,"step":1},
+    {"name":"top_p","type":"number","label":"Top p","info":"Nucleus probability when sampling.","default":1,"minimum":0,"maximum":1,"step":0.1},
+    {"name":"repetition_guard","type":"bool","label":"Repetition guard","info":"Stop runaway token repetition and report repetition_detected termination. May truncate genuine repeated speech; does not repair the transcript.","default":false},
+    {"name":"repetition_penalty","type":"number","label":"Repetition penalty","info":"Positive token repetition penalty.","default":1,"step":0.1},
+    {"name":"disk_experts","type":"bool","label":"Offload expert weights","info":"Keep routed expert weights in the GGUF/host memory and stage selected experts through a bounded backend cache. Dense weights and all expert computation remain on the selected backend.","scope":"session","session_option":"nemotron_transcribe.disk_experts","default":false},
+    {"name":"pin_experts","type":"bool","label":"Keep experts in pinned RAM","info":"With disk_experts, retain complete native expert banks in pinned host RAM for direct uploads. Requires pinned host-buffer support.","scope":"session","session_option":"nemotron_transcribe.pin_experts","default":false},
+    {"name":"expert_cache_size","type":"number","label":"GPU expert slots per layer","info":"Resident expert slots per routed layer with disk_experts. Must cover the model's experts per token and cannot exceed its expert count.","scope":"session","session_option":"nemotron_transcribe.expert_cache_size","default":8,"minimum":1,"step":1},
+    {"name":"disk_expert_read_threads","type":"number","label":"Disk expert read threads","info":"Host workers for staging GGUF expert ranges when disk_experts is true and pin_experts is false. Parallel reads require OpenMP or Apple dispatch.","scope":"session","session_option":"nemotron_transcribe.disk_expert_read_threads","default":4,"minimum":1,"maximum":64,"step":1},
+    {"name":"flash_attention","type":"bool","label":"Flash attention","info":"Use flash attention in the speech and speaker encoders and the decoder.","scope":"session","session_option":"nemotron_transcribe.flash_attention","default":true}
+  ],
+  "qwen_audio_jev": [
+    {"name":"question","type":"text","label":"Question","lines":2,"default":"Is anyone speaking in this audio?"},
+    {"name":"decision_type","type":"choice","label":"Decision type","choices":["noul","choice","score"],"default":"noul"},
+    {"name":"criteria","type":"text","label":"Criteria JSON","lines":3,"info":"Choice/Score: ordered JSON array of labels. Noul: optional object with true and false descriptions."},
+    {"name":"pad_final_chunk","type":"bool","label":"Pad final streaming window","default":true,"info":"Zero-pad a final partial 160 ms window while preserving the original end timestamp."},
+    {"name":"context_size","scope":"session","session_option":"qwen_audio_jev.context_size","type":"number","label":"Context tokens","default":2048,"minimum":256,"maximum":8192,"step":256}
+  ],
+  "lfm_d1_omni": [
+    {"name":"questions","type":"text","label":"Questions JSON","info":"JSON object mapping question names to typed questions, in input order.","lines":4,"default":"{\n  \"speech\": {\n    \"type\": \"noul\",\n    \"instructions\": \"Does someone speak in this recording?\"\n  },\n  \"sound\": {\n    \"type\": \"choice\",\n    \"instructions\": \"What is the main sound?\",\n    \"criteria\": {\n      \"speech\": \"A person speaking\",\n      \"music\": \"Music playing\",\n      \"noise\": \"Background noise\"\n    }\n  }\n}"},
+    {"name":"set_size","type":"number","label":"Questions per batch","info":"Questions packed together per forward pass. Larger sets may affect accuracy.","default":16,"minimum":1,"step":1},
+    {"name":"score_readout","type":"choice","label":"Score readout","info":"How ordered score probabilities are reduced to a score.","default":"median","choices":["median","mean","mode"]},
+    {"name":"attention","type":"choice","label":"Attention","info":"Attention lowering for the audio encoder and decoder.","scope":"session","session_option":"lfm_d1_omni.attention","default":"auto","choices":["auto","flash","eager"]}
+  ],
+  "pocket_tts_small": [
+    {"name":"temperature","type":"number","label":"Temperature","info":"Positive flow noise temperature; defaults to the model configuration. Captured during session preparation.","step":0.1},
+    {"name":"frames_after_eos","type":"number","label":"Frames after eos","info":"Extra frames after EOS; -1 uses the model-derived value.","default":-1,"minimum":-1,"step":1},
+    {"name":"max_frames","type":"number","label":"Max frames","info":"Maximum generated audio frames; zero estimates the cap from text length. Captured during session preparation.","default":0,"minimum":0,"step":1},
+    {"name":"text_chunk_tokens","type":"number","label":"Text chunk tokens","info":"Tokenizer tokens per text chunk; must be positive, default 50. Set during preparation and overridable per request.","default":50,"minimum":1,"step":1},
+    {"name":"noise_clamp","type":"number","label":"Noise clamp","info":"Noise clamp; a negative value disables clamping. Captured during session preparation.","default":-1,"step":0.1},
+    {"name":"eos_threshold","type":"number","label":"Eos threshold","info":"EOS detection threshold; defaults to the checkpoint recommendation.","step":0.1},
+    {"name":"truncate_clone_audio","type":"bool","label":"Truncate clone audio","info":"Truncate voice clone audio. Captured during session preparation.","default":false},
+    {"name":"attention","type":"choice","label":"Attention","info":"GGML acoustic attention implementation.","scope":"session","session_option":"pocket_tts_small.attention","default":"auto","choices":["auto","eager","flash"]},
+    {"name":"kv_cache_type","type":"choice","label":"Kv cache type","info":"GGML acoustic KV cache storage. Native CPU flow requires f32.","scope":"session","session_option":"pocket_tts_small.kv_cache_type","default":"f32","choices":["f32","f16"]},
+    {"name":"voice_state_cache_slots","type":"number","label":"Voice state cache slots","info":"Cached prepared voice states; zero disables reuse.","scope":"session","session_option":"pocket_tts_small.voice_state_cache_slots","default":4,"minimum":0,"step":1},
+    {"name":"mimi_chunk_frames","type":"number","label":"Decoder frames per block","info":"Latent frames per bounded causal waveform-decoder block.","scope":"session","session_option":"pocket_tts_small.mimi_chunk_frames","default":4,"minimum":1,"step":1},
+    {"name":"use_full_mimi","type":"bool","label":"Full-sequence audio decoding","info":"Use a full-utterance waveform graph instead of bounded causal blocks. This can use more device memory.","scope":"session","session_option":"pocket_tts_small.use_full_mimi","default":false}
+  ],
+  "realtime_reuse": [
+    {"name":"exit_layer","type":"number","label":"Exit layer","info":"Number of causal time-frequency blocks; selects the matching trained decoder.","scope":"session","session_option":"realtime_reuse.exit_layer","default":8,"minimum":3,"maximum":12,"step":1},
+    {"name":"lookahead_frames","type":"number","label":"Lookahead frames","info":"Encoder lookahead in 20 ms STFT frames.","scope":"session","session_option":"realtime_reuse.lookahead_frames","default":0,"minimum":0,"maximum":2,"step":1}
+  ],
+  "magenta_realtime_2": [
+    {"name":"temperature","type":"number","label":"Temperature","info":"Sampling temperature; zero selects greedy decoding.","default":1.3,"minimum":0,"step":0.1},
+    {"name":"top_k","type":"number","label":"Top k","info":"Sampling candidate limit; zero keeps all 1024 valid codes.","default":40,"minimum":0,"maximum":1024,"step":1},
+    {"name":"guidance_scale","type":"number","label":"Guidance scale","info":"MusicCoCa style guidance, discretized to the model's trained conditioning tokens.","default":3,"minimum":-1,"maximum":7,"step":0.1},
+    {"name":"note_guidance_scale","type":"number","label":"Note guidance scale","info":"MIDI note guidance.","default":1,"minimum":-1,"maximum":7,"step":0.1},
+    {"name":"drum_guidance_scale","type":"number","label":"Drum guidance scale","info":"Drum guidance.","default":1,"minimum":-1,"maximum":7,"step":0.1},
+    {"name":"use_mapper","type":"bool","label":"Use mapper","info":"Map text style embeddings into the audio embedding space.","default":true},
+    {"name":"drums","type":"number","label":"Drums","info":"Drum conditioning: -1 leaves drums unspecified, 0 requests no drums, 1 requests drums.","default":-1,"minimum":-1,"maximum":1,"step":1},
+    {"name":"pianoroll_file","type":"text","label":"Piano-roll JSON file (server path)","info":"Optional JSON array of 128 MIDI pitch states per frame at 25 Hz: -1 masked, 0 off, 1 sustain, 2 onset, 3 model chooses."}
+  ],
+  "soulx_flashhead": [
+    {"name":"num_inference_steps","type":"number","label":"Num inference steps","info":"Distilled denoising steps.","default":4,"minimum":1,"step":1},
+    {"name":"height","type":"number","label":"Height","info":"Output height, divisible by the VAE spatial stride.","default":512,"minimum":32,"step":1},
+    {"name":"width","type":"number","label":"Width","info":"Output width, divisible by the VAE spatial stride.","default":512,"minimum":32,"step":1},
+    {"name":"audio_guidance_scale","type":"number","label":"Audio guidance scale","info":"Audio CFG scale for non-distilled pretrained checkpoints; distilled Lite/Pro do not use CFG.","default":3,"minimum":0,"step":0.1},
+    {"name":"color_correction_strength","type":"number","label":"Color correction strength","info":"Blend output color statistics toward the reference portrait.","default":1,"minimum":0,"maximum":1,"step":0.1},
+    {"name":"exec_plan","type":"text","label":"Component execution plan JSON","info":"JSON component execution plan. vae.impl is ggml (default) or cudnn. cudnn requires the Lite variant, CUDA backend, and cuDNN Conv3D build support. No artifacts or params are used.","scope":"session","session_option":"soulx_flashhead.exec_plan","default":"{}"}
+  ],
   "ming3_tts": [
     {"name":"template_name","type":"text","label":"Prompt template","placeholder":"Automatic"},
     {"name":"voice_id","type":"text","label":"IP voice name","placeholder":"US_James (IP template only)"},
@@ -54,6 +410,22 @@
     {"name":"min_silence_duration_ms","type":"number","label":"Minimum silence (ms)","default":200,"minimum":0,"step":10},
     {"name":"speech_pad_ms","type":"number","label":"Speech padding (ms)","default":0,"minimum":0,"step":10}
   ],
+  "gigaam_vad": [
+    {"name":"min_speech_duration_ms","type":"number","label":"Minimum speech (ms)","default":100,"minimum":0,"step":1},
+    {"name":"max_segment_duration_sec","type":"number","label":"Maximum segment duration (seconds)","default":30,"minimum":1,"step":0.1,"info":"Applies to longform segmentation."},
+    {"name":"segmentation","type":"choice","label":"Segmentation","default":"speech","choices":["speech","longform"]},
+    {"name":"threshold","type":"number","label":"Speech threshold","default":0.5,"minimum":0,"maximum":1,"step":0.05},
+    {"name":"neg_threshold","type":"number","label":"Speech end threshold","default":0.35,"minimum":0,"maximum":1,"step":0.05},
+    {"name":"min_silence_duration_ms","type":"number","label":"Minimum silence (ms)","default":100,"minimum":0,"step":10}
+  ],
+  "edda_asr": [
+    {"name":"speculative","type":"bool","label":"Speculative decoding","default":true,"info_en":"Draft up to 15 tokens per edda pass with the hurtig drafter; output matches greedy decoding."},
+    {"name":"num_beams","type":"number","label":"Beam count","default":1,"minimum":1,"maximum":16,"step":1,"info_en":"1 decodes greedily; larger values run beam search without the drafter."},
+    {"name":"length_penalty","type":"number","label":"Length penalty","default":1,"minimum":0,"step":0.1},
+    {"name":"draft_block","type":"number","label":"Draft block","default":16,"minimum":2,"maximum":16,"step":1},
+    {"name":"audio_chunk_mode","type":"choice","label":"Audio chunk mode","default":"auto","choices":["auto","silence","fixed","none"]},
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Chunk duration (s)","default":30,"minimum":1,"maximum":30,"step":0.1}
+  ],
   "hviske_asr_v6": [
     {"name":"audio_chunk_mode","type":"choice","label":"Audio chunk mode","default":"auto","choices":["auto","silence","fixed","none"]},
     {"name":"audio_chunk_duration_sec","type":"number","label":"Chunk duration (s)","default":28,"minimum":0.001,"maximum":30,"step":0.1},
@@ -79,12 +451,19 @@
     {"name":"audio_chunk_overlap_sec","type":"number","label":"Chunk overlap (s)","default":0.5,"minimum":0,"step":0.1},
     {"name":"normalize_output","type":"bool","label":"Normalize output","default":true}
   ],
+  "mulacover": [
+    {"name":"tags","type":"text","label":"Style tags"}
+  ],
   "sherpa_kws": [
     {"name":"keywords","type":"text","label":"Keyword tokens (one phrase per line)","lines":3,"placeholder":"Leave empty to use embedded keywords"},
     {"name":"max_active_paths","type":"number","label":"Active decoding paths","default":4,"minimum":1,"step":1},
     {"name":"keywords_score","type":"number","label":"Keyword score","default":1,"minimum":0,"step":0.1},
     {"name":"keywords_threshold","type":"number","label":"Keyword threshold","default":0.25,"minimum":0,"maximum":1,"step":0.05},
     {"name":"num_trailing_blanks","type":"number","label":"Trailing blanks","default":1,"minimum":0,"step":1}
+  ],
+  "dialogue_sidon2": [
+    {"name":"audio_chunk_duration_sec","type":"number","label":"Chunk duration (s)","default":30,"minimum":0.02,"maximum":120,"step":1},
+    {"name":"audio_chunk_overlap_sec","type":"number","label":"Chunk overlap (s)","default":5,"minimum":0,"step":0.1}
   ],
   "tf_gridnet": [
     {"name":"audio_chunk_duration_sec","type":"number","label":"Chunk duration (s, 0 = whole recording)","default":2.4,"minimum":0,"step":0.1},
@@ -198,6 +577,18 @@
   "cohere_asr": [
     {"name": "pnc", "type": "bool", "label": "Punctuation and capitalization", "default": true},
     {"name": "audio_chunk_mode", "type": "choice", "label": "Audio chunk mode", "default": "auto", "choices": ["auto", "quiet_energy", "fixed", "none"]},
+    {"name": "audio_chunk_duration_sec", "type": "number", "label": "Audio chunk duration (s)", "default": 35, "minimum": 0.04, "maximum": 35, "step": 0.1}
+  ],
+  "cohere_asr2": [
+    {"name": "transcript_mode", "type": "choice", "label": "Transcript mode", "default": "verbatim", "choices": ["verbatim", "clean"]},
+    {"name": "return_timestamps", "type": "bool", "label": "Word timestamps", "default": false, "info_en": "Return word timestamps in the response JSON; Chinese and Japanese use tokenizer-piece timestamps."},
+    {"name": "num_beams", "type": "number", "label": "Beam count", "default": 1, "minimum": 1, "step": 1, "info_en": "1 uses greedy decoding; larger values enable beam search and increase decoding work."},
+    {"name": "length_penalty", "type": "number", "label": "Length penalty", "default": 1, "step": 0.1, "info_en": "Beam-search score normalization: 0 compares unnormalized scores; higher values favor longer transcripts."},
+    {"name": "audio_chunk_mode", "type": "choice", "label": "Audio chunk mode", "default": "auto", "choices": ["auto", "quiet_energy", "vad", "fixed", "none"]},
+    {"name": "audio_chunk_duration_sec", "type": "number", "label": "Audio chunk duration (s)", "default": 35, "minimum": 0.04, "maximum": 35, "step": 0.1}
+  ],
+  "cohere-asr2-align": [
+    {"name": "audio_chunk_mode", "type": "choice", "label": "Audio chunk mode", "default": "auto", "choices": ["auto", "quiet_energy", "vad", "fixed", "none"]},
     {"name": "audio_chunk_duration_sec", "type": "number", "label": "Audio chunk duration (s)", "default": 35, "minimum": 0.04, "maximum": 35, "step": 0.1}
   ],
   "moss_transcribe_diarize": [
@@ -501,6 +892,23 @@
     {"name": "edge_pad_duration_sec", "type": "number", "label": "edge_pad_duration_sec", "default": 0.1, "minimum": 0.0, "step": 0.05}
   ],
 
+  "ace_music": [
+    {"name": "perf_mode", "type": "choice", "label": "Performance mode", "choices": ["off", "cuda_perf"], "default": "off", "scope": "session", "session_option": "ace_music.perf_mode", "info": "cuda_perf can also benefit other backends. Reload after changing."},
+    {"name": "stream_chunk_policy", "type": "choice", "label": "Streaming chunk policy", "choices": ["fixed", "grow"], "default": "fixed", "info": "Streaming only. Grow starts at 32 frames and doubles up to the window size."},
+    {"name": "stream_frames_per_event", "type": "number", "label": "Streaming window (frames)", "minimum": 32, "maximum": 768, "step": 1, "default": 768, "info": "Streaming only. Includes overlap. Each frame is 40 ms."},
+    {"name": "num_inference_steps", "type": "number", "label": "Sampling steps", "default": 15, "minimum": 1, "step": 1, "precision": 0},
+    {"name": "sampler_mode", "type": "choice", "label": "Sampler", "default": "ab3", "choices": ["ab3", "euler"]},
+    {"name": "loop_depth", "type": "choice", "label": "Language-model loop depth", "default": "2", "choices": ["1", "2", "3"]},
+    {"name": "mem_saver_level", "type": "number", "label": "Memory saver level", "step": 1, "precision": 0, "default": 0, "info": "0 keeps defaults. Level 1 and above use CPU text encoding and smaller VAE tiles. Level 2 and above also release the language model before offline rendering, delaying first audio.", "scope": "session", "session_option": "ace_music.mem_saver_level"},
+    {"name": "vae_tile_frames", "type": "number", "label": "VAE tile frames", "default": 128, "minimum": 33, "maximum": 128, "step": 1, "precision": 0, "info": "Includes 32 frames of context. Smaller tiles reduce VRAM; memory saver caps this at 64.", "scope": "session", "session_option": "ace_music.vae_tile_frames"},
+    {"name": "vae_direct_output_conv", "type": "bool", "label": "Direct VAE output convolution", "default": false, "info": "Requires CUDA and vae.impl=ggml in the execution plan. Uses slightly more VRAM for faster decoding.", "scope": "session", "session_option": "ace_music.vae_direct_output_conv"},
+    {"name": "llm_weight_type", "type": "choice", "label": "Language-model weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "ace_music.llm_weight_type"},
+    {"name": "dit_weight_type", "type": "choice", "label": "DiT weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "ace_music.dit_weight_type"},
+    {"name": "text_encoder_weight_type", "type": "choice", "label": "Text-encoder weights", "default": "native", "choices": ["native", "f32", "f16", "bf16", "q8_0"], "info": "Native preserves the selected package precision. Reload after changing.", "scope": "session", "session_option": "ace_music.text_encoder_weight_type"},
+    {"name": "vae_weight_type", "type": "choice", "label": "Waveform decoder weights", "default": "native", "choices": ["native", "f16", "f32"], "info": "F32 requires vae.impl=ggml. cuDNN and ANE require F16. Reload after changing.", "scope": "session", "session_option": "ace_music.vae_weight_type"},
+    {"name": "exec_plan", "type": "text", "label": "Execution plan JSON", "default": "{}", "info": "Configure the text encoder and VAE backends. Reload after changing.", "scope": "session", "session_option": "ace_music.exec_plan"}
+  ],
+
   "ace_step": [
     {"name": "lora", "type": "text", "scope": "session", "session_option": "ace_step.lora", "label": "LoRA adapter", "default": "", "info": "Adapter file or PEFT directory on the server; relative paths use the model root."},
     {"name": "lora_scale", "type": "number", "scope": "session", "session_option": "ace_step.lora_scale", "label": "LoRA strength", "default": 1, "step": 0.1, "info": "Multiplies the adapter metadata scale; zero disables the adapter."},
@@ -541,6 +949,7 @@
   ],
 
   "yue2": [
+    {"name": "lyrics_guidance_scale", "type": "number", "label": "Lyrics guidance scale", "minimum": 0, "maximum": 20, "info": "Optional separate lyrics guidance for RS-FTW. Blank retains shared guidance."},
     {"name": "ar_lora", "type": "text", "scope": "session", "session_option": "yue2.ar_lora", "label": "ar_lora", "label_en": "AR LoRA adapter", "default": "", "placeholder": "/path/to/ar_lora_inst_v3abc.safetensors", "info": "Unfused AR adapter for score and semantic planning; relative paths resolve against the model root. Reload the model after changing this value."},
     {"name": "ar_lora_scale", "type": "number", "scope": "session", "session_option": "yue2.ar_lora_scale", "label": "ar_lora_scale", "label_en": "AR LoRA strength", "default": 1, "step": 0.1, "info": "Scales the AR adapter deltas; 0 disables it. Reload the model after changing this value."},
     {"name": "nar_lora", "type": "text", "scope": "session", "session_option": "yue2.nar_lora", "label": "nar_lora", "label_en": "NAR LoRA adapter", "default": "", "placeholder": "/path/to/nar_lora_joint_v4.safetensors", "info": "Unfused NAR adapter for acoustic detail; relative paths resolve against the model root. Reload the model after changing this value."},
@@ -665,7 +1074,7 @@
   ],
 
   "irodori_tts": [
-    {"name": "num_inference_steps", "type": "number", "label": "采样步数（留空使用模型默认）", "label_en": "Sampling steps (RF default 40; MeanFlow default 4)", "minimum": 1, "step": 1, "precision": 0},
+    {"name": "num_inference_steps", "type": "number", "label": "采样步数（留空使用模型默认）", "label_en": "Sampling steps (RF default 40; MeanFlow default 4)", "minimum": 1, "step": 1, "precision": 0, "placeholder": "RF 40 or MeanFlow 4"},
     {"name": "duration_sec", "type": "number", "label": "duration_sec（0=模型自动预测时长）", "label_en": "duration_sec (0 = auto)", "default": 0, "minimum": 0, "step": 0.5},
     {"name": "duration_scale", "type": "slider", "label": "duration_scale（语速倒数，越大越慢）", "label_en": "duration_scale", "default": 1.0, "minimum": 0.5, "maximum": 2.0, "step": 0.05}
   ],

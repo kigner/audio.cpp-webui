@@ -28,6 +28,7 @@ public:
     Drama3Generator(std::shared_ptr<const Drama3Assets> assets, core::ExecutionContext & execution,
                     const runtime::SessionOptions & options, bool streaming);
     ~Drama3Generator();
+    void select_lora(const std::string & id) { tower_->select_lora(id); }
     codecs::FishDacCodes encode_reference(const runtime::AudioBuffer & audio);
     void warm_streaming_codec(const codecs::FishDacCodes & reference);
     Drama3Generation generate(const std::string & text, const std::vector<Drama3Take> & references,
@@ -64,6 +65,8 @@ private:
     bool prefill_disk_write_warned_ = false;
     bool device_sampling_ = false;
     size_t codec_batch_frames_ = 4;
+    int64_t codec_window_frames_ = 0;
+    bool codec_overlap_ = false;
     bool codec_async_decode_ = true;
     runtime::StreamingAudioController<int32_t> streaming_audio_;
     std::unique_ptr<Drama3BackboneDecoderRuntime> backbone_;

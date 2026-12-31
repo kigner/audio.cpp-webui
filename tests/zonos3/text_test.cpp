@@ -1,7 +1,7 @@
-// ZONOS3 text normalization fallback, language codes, .npy voice files and phoneme-marker rejection.
-#include "engine/community_models/zonos3/npy.h"
-#include "engine/community_models/zonos3/textnorm.h"
-#include "engine/community_models/zonos3/tokenizer.h"
+// ZONOS3 text normalization, language codes, .npy voice files and phoneme-marker rejection.
+#include "engine/community_models/zonos3/shared/npy.h"
+#include "engine/community_models/zonos3/shared/textnorm.h"
+#include "engine/community_models/zonos3/shared/tokenizer.h"
 #include "engine/framework/runtime/errors.h"
 
 #include <cstdio>
@@ -48,11 +48,43 @@ int main() {
         expect(zonos3::zonos3_collapse_line_breaks("x \x1c y") == "x y", "U+001C is Python whitespace");
         expect(zonos3::zonos3_normalize_text("keep\nme", "en_us", false) == "keep\nme", "disabled normalization");
 
+        if (!zonos3::zonos3_textnorm_linked()) {
+            expect(zonos3::zonos3_normalize_text("I have 12 apples.", "en_us", true) == "I have twelve apples.",
+                   "shared TN English numbers");
+            expect(zonos3::zonos3_normalize_text("<laugh/>\n12  apples</shouting >", "en_gb", true) == "<laugh/> twelve  apples</shouting >",
+                   "nonverbal tags and whitespace");
+            for (const auto & pair : std::vector<std::pair<std::string, std::string>>{
+                {"2 ½", "two and a half"}, {"-½", "minus one half"},
+                {"1,000½", "one thousand and a half"}}) {
+                expect(zonos3::zonos3_normalize_text(pair.first, "en_us", true) == pair.second,
+                       "shared TN fractions: " + pair.first);
+            }
+            for (const std::string language : {"fr_fr", "de", "es", "it", "ja", "cmn", "ko"}) {
+                const auto first = zonos3::zonos3_normalize_text("12", language, true);
+                expect(first != "12" && !first.empty(), "shared TN numbers: " + language);
+                expect(zonos3::zonos3_normalize_text("12", language, true) == first,
+                       "repeated shared TN: " + language);
+            }
+            expect(zonos3::zonos3_normalize_text("12\napples", "pt_br", true) == "12 apples",
+                   "Portuguese preserves numbers without a shared language pack");
+            expect(zonos3::zonos3_normalize_text("cafe\xCC\x81\n12", "pt_br", true) == "cafe\xCC\x81 12",
+                   "Portuguese preserves original Unicode bytes");
+        }
+
         expect(zonos3::zonos3_language("en") == "en_us" && zonos3::zonos3_language("zh") == "cmn" &&
                    zonos3::zonos3_language("pt") == "pt_br" && zonos3::zonos3_language("ko") == "ko",
                "language aliases");
-        expect_rejected([] { (void) zonos3::zonos3_language("ru"); },
-                        "zonos3 language must be one of en_us, en_gb, fr_fr, de, es, it, pt_br, ja, cmn, ko", "language ru");
+        expect(zonos3::zonos3_mini_language(" EN-GB ") == "en_gb", "canonical locale");
+        for (const std::string code : {
+                 "ar", "bg", "bn", "cs", "da", "el", "fi", "gu", "he", "hi", "hu", "id",
+                 "ka", "kn", "ml", "mr", "ms", "nl", "no", "or", "pa", "pl", "ro", "ru",
+                 "sk", "sv", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi"}) {
+            expect(zonos3::zonos3_mini_language(code) == code, "language without grammar: " + code);
+            expect(zonos3::zonos3_normalize_text("Привет!\n12  <laugh/>", code, true) == "Привет! 12  <laugh/>",
+                   "preserve text without grammar: " + code);
+        }
+        expect_rejected([] { (void) zonos3::zonos3_mini_language("xx"); }, "unsupported language", "invalid code");
+        expect_rejected([] { (void) zonos3::zonos3_language("ru"); }, "unsupported language", "Small grammar");
 
         std::vector<float> embedding(192);
         for (size_t i = 0; i < embedding.size(); ++i) embedding[i] = 0.25f * static_cast<float>(i) - 7.0f;

@@ -1,7 +1,10 @@
 #include "engine/community_models/fish_drama3/prompt.h"
+#include "engine/framework/text/codepoints.h"
 
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/debug/trace.h"
+
+#include <utf8proc.h>
 
 #include <algorithm>
 #include <array>
@@ -17,18 +20,11 @@ const std::regex speaker_pattern(R"(<\|speaker:([0-9]+)\|>)");
 size_t leading_space_bytes(const std::string & text) {
     size_t offset = 0;
     while (offset < text.size()) {
-        const auto first = static_cast<unsigned char>(text[offset]);
-        uint32_t code = first;
-        size_t width = 1;
-        if ((first & 0xe0) == 0xc0) { code = first & 0x1f; width = 2; }
-        else if ((first & 0xf0) == 0xe0) { code = first & 0x0f; width = 3; }
-        else if ((first & 0xf8) == 0xf0) { code = first & 7; width = 4; }
-        if (offset + width > text.size()) break;
-        for (size_t part = 1; part < width; ++part) code = (code << 6) | (static_cast<unsigned char>(text[offset + part]) & 0x3f);
-        const bool whitespace = (code >= 9 && code <= 13) || code == 0x20 || code == 0x85 || code == 0xa0 ||
-            code == 0x1680 || (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029 ||
-            code == 0x202f || code == 0x205f || code == 0x3000;
-        if (!whitespace) break;
+        utf8proc_int32_t cp;
+        const auto width = utf8proc_iterate(
+            reinterpret_cast<const utf8proc_uint8_t *>(text.data() + offset), text.size() - offset, &cp);
+        if (width < 0) throw runtime::InvalidRequestError("Drama3: invalid UTF-8 in prompt");
+        if (!text::is_unicode_whitespace(cp)) break;
         offset += width;
     }
     return offset;
@@ -46,6 +42,16 @@ std::string tagged(const std::string & text, bool reference) {
 }
 
 }  // namespace
+
+std::string drama3_chunk_text(const std::string & text, std::string & active_speaker) {
+    const auto leading = leading_space_bytes(text);
+    if (leading == text.size()) return text;
+    std::sregex_iterator tag(text.begin(), text.end(), speaker_pattern), end;
+    const bool explicit_speaker = tag != end && static_cast<size_t>(tag->position()) == leading;
+    auto result = explicit_speaker || active_speaker.empty() ? text : active_speaker + " " + text;
+    for (; tag != end; ++tag) active_speaker = tag->str();
+    return result;
+}
 
 void validate_drama3_text(const std::string & text, const char * location) {
     if (leading_space_bytes(text) == text.size()) throw runtime::InvalidRequestError(std::string(location) + ": text is empty");

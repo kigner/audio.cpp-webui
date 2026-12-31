@@ -1,4 +1,7 @@
+#include "engine/community_models/piper_tts/rknn_decoder.h"
+#include "engine/community_models/piper_tts/rknn_duration_encoder.h"
 #include "engine/community_models/piper_tts/session.h"
+#include "engine/community_models/piper_tts/language.h"
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/debug/profiler.h"
@@ -8,11 +11,11 @@
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
-#include "engine/framework/text/utf8.h"
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -65,7 +68,7 @@ int64_t chunk_size_from_request(const runtime::TaskRequest & request) {
         {"text_chunk_size", "chunk_size"});
     const int64_t chunk_size = value.value_or(280);
     if (chunk_size <= 0) {
-        throw std::runtime_error("Piper TTS text_chunk_size must be positive");
+        throw runtime::InvalidRequestError("Piper TTS text_chunk_size must be positive");
     }
     return chunk_size;
 }
@@ -116,37 +119,47 @@ PiperTtsSession::PiperTtsSession(
         assets_->config.espeak_voice,
         assets_->config.phoneme_id_map,
         1000);
-    runtime_ = std::make_unique<PiperVitsRuntime>(
-        assets_,
-        options.backend,
-        decoder_plan.impl == "rknn"
-            ? engine::rknn::resolve_engine_path(decoder_plan.artifacts.at("main"), assets_->resources.model_directory())
-            : std::string{},
-        exec_plan.at("duration_encoder").backend,
-        exec_plan.at("duration_flows").backend,
-        // The encoder artifact names a comma-separated ladder of engines; each is
-        // named relative to the model like any other artifact.
-        [&]() {
-            const auto & encoder_plan = exec_plan.at("duration_encoder");
-            if (encoder_plan.impl != "rknn") {
-                return std::string{};
+    modules::VitsExecutionPlan plan;
+    plan.duration_encoder = exec_plan.at("duration_encoder").backend;
+    plan.duration_flows = exec_plan.at("duration_flows").backend;
+    const auto & encoder_plan = exec_plan.at("duration_encoder");
+    std::string encoder_path;
+    if (encoder_plan.impl == "rknn") {
+        // Each entry in the encoder ladder is relative to the model directory.
+        std::istringstream stream(encoder_plan.artifacts.at("main"));
+        for (std::string artifact; std::getline(stream, artifact, ',');) {
+            const auto at = artifact.find_first_not_of(" \t");
+            if (at == std::string::npos) {
+                continue;
             }
-            std::string out;
-            std::istringstream stream(encoder_plan.artifacts.at("main"));
-            for (std::string artifact; std::getline(stream, artifact, ',');) {
-                const auto at = artifact.find_first_not_of(" \t");
-                if (at == std::string::npos) {
-                    continue;
-                }
-                artifact = artifact.substr(at, artifact.find_last_not_of(" \t") - at + 1);
-                if (!out.empty()) {
-                    out += ",";
-                }
-                out += engine::rknn::resolve_engine_path(
-                    artifact, assets_->resources.model_directory());
+            artifact = artifact.substr(at, artifact.find_last_not_of(" \t") - at + 1);
+            if (!encoder_path.empty()) {
+                encoder_path += ",";
             }
-            return out;
-        }());
+            encoder_path += engine::rknn::resolve_engine_path(
+                artifact, assets_->resources.model_directory());
+        }
+    }
+    if (!encoder_path.empty()) {
+        auto encoder = std::make_shared<PiperTtsRknnDurationEncoder>(encoder_path, assets_->config.inter_channels);
+        plan.encode = [encoder](const auto & ids, auto & stats, auto & conditioning) {
+            if (static_cast<int64_t>(ids.size()) > encoder->max_tokens()) return false;
+            encoder->encode(ids, stats, conditioning);
+            return true;
+        };
+    }
+    if (decoder_plan.impl == "rknn") {
+        const auto & rates = assets_->config.upsample_rates;
+        auto decoder = std::make_shared<PiperTtsRknnDecoder>(
+            engine::rknn::resolve_engine_path(decoder_plan.artifacts.at("main"), assets_->resources.model_directory()),
+            assets_->config.inter_channels, std::accumulate(rates.begin(), rates.end(), int64_t{1}, std::multiplies<>()));
+        plan.decode = [decoder](const float * data, int64_t channels, int64_t frames) {
+            return decoder->decode(data, channels, frames);
+        };
+    }
+    execution_ = std::make_unique<core::ExecutionContext>(options.backend);
+    runtime_ = std::make_unique<modules::VitsRuntime>(*assets_->weights, assets_->config, *execution_,
+                                                     std::move(plan), kFamily);
 }
 
 PiperTtsSession::~PiperTtsSession() = default;
@@ -160,9 +173,10 @@ void PiperTtsSession::prepare(const runtime::SessionPreparationRequest & request
     mark_prepared();
 }
 
-PiperTtsGenerationOptions PiperTtsSession::generation_options(
+modules::VitsGenerationOptions PiperTtsSession::generation_options(
     const runtime::TaskRequest & request) const {
-    PiperTtsGenerationOptions out;
+    modules::VitsGenerationOptions out;
+    out.seed = 1234;
     if (const auto value = runtime::parse_positive_finite_float_option(
             request.options,
             {"speed"})) {
@@ -173,7 +187,7 @@ PiperTtsGenerationOptions PiperTtsSession::generation_options(
         out.speaking_rate = *request.voice->style->speaking_rate;
     }
     if (!std::isfinite(out.speaking_rate) || out.speaking_rate < 0.5F || out.speaking_rate > 2.0F) {
-        throw std::runtime_error("Piper TTS speaking_rate must be between 0.5 and 2.0");
+        throw runtime::InvalidRequestError("Piper TTS speaking_rate must be between 0.5 and 2.0");
     }
     if (const auto value = runtime::parse_finite_float_option(
             request.options,
@@ -181,7 +195,7 @@ PiperTtsGenerationOptions PiperTtsSession::generation_options(
         out.variation = *value;
     }
     if (out.variation < 0.0F || out.variation > 1.0F) {
-        throw std::runtime_error("Piper TTS variation must be between 0.0 and 1.0");
+        throw runtime::InvalidRequestError("Piper TTS variation must be between 0.0 and 1.0");
     }
     if (const auto value = runtime::parse_finite_float_option(
             request.options,
@@ -189,7 +203,7 @@ PiperTtsGenerationOptions PiperTtsSession::generation_options(
         out.duration_variation = *value;
     }
     if (out.duration_variation < 0.0F || out.duration_variation > 2.0F) {
-        throw std::runtime_error("Piper TTS duration_variation must be between 0.0 and 2.0");
+        throw runtime::InvalidRequestError("Piper TTS duration_variation must be between 0.0 and 2.0");
     }
     if (const auto value = runtime::parse_u32_option(request.options, {"seed"})) {
         out.seed = *value;
@@ -205,10 +219,7 @@ runtime::TaskResult PiperTtsSession::run(const runtime::TaskRequest & request) {
     if (request.audio_input.has_value()) {
         throw std::runtime_error("Piper TTS does not accept audio input");
     }
-    if (!request.text_input->language.empty() &&
-        request.text_input->language != "en" &&
-        request.text_input->language != "en-us" &&
-        request.text_input->language != "English") {
+    if (!piper_tts::accepts_language("en", request.text_input->language)) {
         throw std::runtime_error("Piper TTS supports English only");
     }
     const int64_t chunk_size = chunk_size_from_request(request);
@@ -232,7 +243,7 @@ runtime::TaskResult PiperTtsSession::run(const runtime::TaskRequest & request) {
         auto chunk_options = base_options;
         chunk_options.seed += static_cast<uint32_t>(index);
         auto audio = runtime_->synthesize(frontend.token_ids, chunk_options);
-        apply_piper_tts_edge_fade(audio.samples, audio.sample_rate);
+        modules::apply_vits_edge_fade(audio.samples, audio.sample_rate);
         runtime::append_audio_buffer(merged, audio);
     }
     for (float & sample : merged.samples) {

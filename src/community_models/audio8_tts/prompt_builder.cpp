@@ -1,4 +1,6 @@
 #include "engine/community_models/audio8_tts/prompt_builder.h"
+#include "engine/framework/text/codepoints.h"
+#include "engine/framework/text/preparation.h"
 
 #include <regex>
 #include <stdexcept>
@@ -16,178 +18,40 @@ struct CodeSpan {
     const Audio8TtsCodes * codes = nullptr;
 };
 
-// Golden parity with Audio8_TTS/audio8_tts_data.py + onnx_runtime/arktts_runtime/prompt.py
-// CJK ranges from _CJK_RANGES, line-break set from _LINE_BREAK_RE.
-bool is_cjk(uint32_t cp) {
-    return (0x1100 <= cp && cp <= 0x11FF) || (0x2E80 <= cp && cp <= 0x2FDF) ||
-           (0x3000 <= cp && cp <= 0x303F) || (0x3040 <= cp && cp <= 0x30FF) ||
-           (0x3100 <= cp && cp <= 0x31FF) || (0x3400 <= cp && cp <= 0x4DBF) ||
-           (0x4E00 <= cp && cp <= 0x9FFF) || (0xA960 <= cp && cp <= 0xA97F) ||
-           (0xAC00 <= cp && cp <= 0xD7A3) || (0xD7B0 <= cp && cp <= 0xD7FF) ||
-           (0xF900 <= cp && cp <= 0xFAFF) || (0xFE30 <= cp && cp <= 0xFE4F) ||
-           (0xFF01 <= cp && cp <= 0xFF9F) || (0x20000 <= cp && cp <= 0x2FA1F);
-}
-
-bool is_line_break(uint32_t cp) {
-    return cp == 0x0D || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x1C ||
-           cp == 0x1D || cp == 0x1E || cp == 0x85 || cp == 0x2028 || cp == 0x2029;
-}
-
-bool is_space(uint32_t cp) {
-    if (cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C ||
-        cp == 0x0D || cp == 0x1C || cp == 0x1D || cp == 0x1E || cp == 0x85 ||
-        cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 ||
-        cp == 0x202F || cp == 0x205F || cp == 0x3000) {
-        return true;
-    }
-    if (0x2000 <= cp && cp <= 0x200A) {
-        return true;
+// Audio8 joins soft wraps across these blocks, including kana and Hangul.
+bool is_cjk(char32_t cp) {
+    static constexpr text::CodepointRange ranges[] = {
+        text::hangul_jamo_block, {0x2E80, 0x2FDF}, text::cjk_symbols_and_punctuation_block, text::kana,
+        {0x3100, 0x31FF}, text::cjk_extension_a_block, text::cjk_unified_ideographs_block, text::hangul_jamo_extended_a_block,
+        text::hangul_syllables, text::hangul_jamo_extended_b_block, text::cjk_compatibility_ideographs_block, text::cjk_compatibility_forms_block,
+        {0xFF01, 0xFF9F}, {0x20000, 0x2FA1F}};
+    for (const auto & range : ranges) {
+        if (range.contains(cp)) return true;
     }
     return false;
-}
-
-bool is_control_category(uint32_t cp) {
-    if (cp <= 0x1F) {
-        return !is_space(cp);
-    }
-    if (cp == 0x7F) {
-        return true;
-    }
-    if (0x80 <= cp && cp <= 0x9F) {
-        return true;
-    }
-    if ((0x200B <= cp && cp <= 0x200F) || (0x202A <= cp && cp <= 0x202E) ||
-        (0x2060 <= cp && cp <= 0x206F) || cp == 0xFEFF) {
-        return true;
-    }
-    if (0xD800 <= cp && cp <= 0xDFFF) {
-        return true;
-    }
-    return false;
-}
-
-std::vector<uint32_t> decode_utf8(const std::string & s) {
-    std::vector<uint32_t> out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        uint32_t cp = 0;
-        size_t len = 0;
-        if (c < 0x80) {
-            cp = c;
-            len = 1;
-        } else if ((c & 0xE0) == 0xC0) {
-            cp = c & 0x1F;
-            len = 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            cp = c & 0x0F;
-            len = 3;
-        } else if ((c & 0xF8) == 0xF0) {
-            cp = c & 0x07;
-            len = 4;
-        } else {
-            cp = 0xFFFD;
-            len = 1;
-        }
-        if (i + len > s.size()) {
-            cp = 0xFFFD;
-            len = 1;
-        } else {
-            for (size_t j = 1; j < len; ++j) {
-                unsigned char cc = static_cast<unsigned char>(s[i + j]);
-                if ((cc & 0xC0) != 0x80) {
-                    cp = 0xFFFD;
-                    len = j;
-                    break;
-                }
-                cp = (cp << 6) | (cc & 0x3F);
-            }
-        }
-        out.push_back(cp);
-        i += len;
-    }
-    return out;
-}
-
-std::string encode_utf8(const std::vector<uint32_t> & cps) {
-    std::string out;
-    out.reserve(cps.size() * 2);
-    for (uint32_t cp : cps) {
-        if (cp < 0x80) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800) {
-            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
-    }
-    return out;
-}
-
-std::string normalize_whitespace(const std::string & text) {
-    auto cps = decode_utf8(text);
-    std::vector<uint32_t> out;
-    out.reserve(cps.size());
-    size_t i = 0;
-    while (i < cps.size()) {
-        if (is_space(cps[i])) {
-            size_t j = i;
-            bool has_line_break = false;
-            while (j < cps.size() && is_space(cps[j])) {
-                if (is_line_break(cps[j])) {
-                    has_line_break = true;
-                }
-                ++j;
-            }
-            uint32_t left = (i > 0) ? cps[i - 1] : 0;
-            uint32_t right = (j < cps.size()) ? cps[j] : 0;
-            bool left_cjk = left != 0 && is_cjk(left);
-            bool right_cjk = right != 0 && is_cjk(right);
-            if (!(has_line_break && left_cjk && right_cjk)) {
-                out.push_back(0x20);
-            }
-            i = j;
-        } else {
-            out.push_back(cps[i]);
-            ++i;
-        }
-    }
-    size_t start = 0;
-    while (start < out.size() && out[start] == 0x20) {
-        ++start;
-    }
-    size_t end = out.size();
-    while (end > start && out[end - 1] == 0x20) {
-        --end;
-    }
-    std::vector<uint32_t> trimmed(out.begin() + static_cast<std::ptrdiff_t>(start),
-                                  out.begin() + static_cast<std::ptrdiff_t>(end));
-    return encode_utf8(trimmed);
 }
 
 std::string clean_text(const std::string & value, const char * field_name = "text") {
-    auto cps = decode_utf8(value);
-    std::vector<uint32_t> filtered;
-    filtered.reserve(cps.size());
-    for (uint32_t cp : cps) {
-        if (is_space(cp)) {
-            filtered.push_back(cp);
-        } else if (is_control_category(cp)) {
-            continue;
+    namespace prep = text::normalization;
+    auto chars = text::utf8_to_utf32(value);
+    size_t written = 0, content_end = 0;
+    bool line_break = false;
+    for (const auto cp : chars) {
+        if (text::is_extended_whitespace(cp)) {
+            line_break |= (cp >= 0x0A && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x1E) ||
+                          cp == 0x85 || cp == 0x2028 || cp == 0x2029;
         } else {
-            filtered.push_back(cp);
+            // Upstream excludes Unicode category C except whitespace.
+            if (text::is_unicode_other(cp)) continue;
+            if (line_break && content_end && is_cjk(chars[content_end - 1]) && is_cjk(cp))
+                written = content_end;
+            content_end = written + 1;
+            line_break = false;
         }
+        chars[written++] = cp;
     }
-    std::string intermediate = encode_utf8(filtered);
-    std::string cleaned = normalize_whitespace(intermediate);
+    chars.resize(written);
+    auto cleaned = prep::prepare_text(text::utf32_to_utf8(chars), {prep::UnicodeForm::Preserve});
     if (cleaned.empty()) {
         throw std::runtime_error(std::string(field_name) + " must not be empty");
     }

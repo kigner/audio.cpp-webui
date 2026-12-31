@@ -40,6 +40,23 @@ uint64_t parse_seed(const std::string & value) {
     return *parsed;
 }
 
+void test_memory_saver_levels() {
+    const auto parse = [](const std::string & value) {
+        return engine::runtime::parse_int_option({{"mem_saver_level", value}}, {"mem_saver_level"});
+    };
+    for (int level : {-1, 0, 1, 2, 3, 42})
+        engine::test::require(parse(std::to_string(level)) == level, "integer level must pass through unchanged");
+    engine::test::require(!parse("").has_value(), "empty session option is unset");
+    for (auto value : {"true", "balanced", "1.5", "2x"}) {
+        try {
+            (void) parse(value);
+        } catch (const engine::runtime::InvalidRequestError &) {
+            continue;
+        }
+        throw std::runtime_error(std::string("accepted invalid memory saver level: ") + value);
+    }
+}
+
 void require_seed_rejected(const std::string & value) {
     try {
         (void) parse_seed(value);
@@ -328,6 +345,17 @@ void test_out_format_selects_wav_sample_format() {
         defaults.peak_policy == engine::audio::WavPeakPolicy::HardClip,
         "no --out-format keeps hard clip");
 
+    engine::test::require(defaults.output_gain_db == 0.0F && defaults.limiter.ceiling == 0.995F,
+        "no processing flags preserve historical WAV defaults");
+    const char * processing[] = {"cli", "--output-gain-db", "6", "--peak-policy", "lookahead", "--ceiling-dbfs", "-2"};
+    const auto selected = minitts::cli::audio_output_options_from_cli(7, const_cast<char **>(processing));
+    engine::test::require(selected.output_gain_db == 6.0F && selected.ceiling_dbfs == -2.0F &&
+        selected.peak_policy == engine::audio::WavPeakPolicy::LookaheadLimit, "output processing CLI options");
+    const char * bad_policy[] = {"cli", "--peak-policy", "soft_clip"};
+    bool rejected = false;
+    try { minitts::cli::audio_output_options_from_cli(3, const_cast<char **>(bad_policy)); }
+    catch (const std::runtime_error &) { rejected = true; }
+    engine::test::require(rejected, "unsupported peak policies fail explicitly");
     const char * float_flag[] = {"audiocpp_cli", "--out", "a.wav", "--out-format", "float32"};
     engine::test::require(
         minitts::cli::wav_write_options_from_cli(5, const_cast<char **>(float_flag)).format ==
@@ -1040,6 +1068,7 @@ int main() {
     test_float_numbers_keep_json_formatting();
     test_unsafe_integer_numbers_are_not_silently_rounded();
     test_malformed_seeds_are_invalid_requests();
+    test_memory_saver_levels();
     test_random_seed_resolution();
     test_audio_only_language_is_request_option();
     test_audio_chunk_shortcut_uses_canonical_name();

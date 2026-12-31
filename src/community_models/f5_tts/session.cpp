@@ -165,7 +165,7 @@ runtime::RunMode F5TTSSession::run_mode() const noexcept {
 
 void F5TTSSession::prepare(const runtime::SessionPreparationRequest & request) {
     (void) request;
-    // Graphs are built lazily on first synthesis (bucketed by duration).
+    // Graphs are built lazily on first synthesis (cached for the last pass length and token count).
 }
 
 runtime::TaskResult F5TTSSession::run(const runtime::TaskRequest & request) {
@@ -200,7 +200,7 @@ runtime::TaskResult F5TTSSession::run(const runtime::TaskRequest & request) {
         req.steps = std::stoi(*v);
     }
     if (req.steps <= 0) {
-        throw std::runtime_error("num_inference_steps must be positive");
+        throw runtime::InvalidRequestError("num_inference_steps must be positive");
     }
     if (const auto v = runtime::find_option(request.options, {"cfg_strength", "guidance_scale"})) {
         req.cfg_strength = std::stof(*v);

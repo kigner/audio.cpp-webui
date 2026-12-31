@@ -52,7 +52,7 @@ SopranoGenerationOptions request_generation_options(const runtime::TaskRequest &
     }
     if (const auto value = runtime::parse_finite_float_option(request.options, {"temperature"})) {
         if (*value <= 0.0F) {
-            throw std::runtime_error("Soprano temperature must be positive");
+            throw runtime::InvalidRequestError("Soprano temperature must be positive");
         }
         out.temperature = *value;
     }
@@ -73,7 +73,7 @@ SopranoGenerationOptions request_generation_options(const runtime::TaskRequest &
         out.seed = runtime::random_u64_seed();
     }
     if (out.max_new_tokens < 1) {
-        throw std::runtime_error("Soprano max_tokens must be positive");
+        throw runtime::InvalidRequestError("Soprano max_tokens must be positive");
     }
     return out;
 }
@@ -265,14 +265,8 @@ std::optional<runtime::StreamEvent> SopranoTTSOfflineSession::next_stream_event(
         {},
     });
     streaming_chunks_.push_back(std::move(audio));
-    if (stream_sink_) {
-        stream_sink_(event);
-    }
     ++streaming_index_;
     return event;
-}
-void SopranoTTSOfflineSession::set_stream_event_sink(runtime::StreamEventCallback sink) {
-    stream_sink_ = std::move(sink);
 }
 runtime::TaskResult SopranoTTSOfflineSession::finish_stream() {
     if (!streaming_started_) {

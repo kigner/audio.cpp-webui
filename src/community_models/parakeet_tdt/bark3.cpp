@@ -12,16 +12,6 @@
 #include <utility>
 
 namespace engine::community_models::parakeet_tdt {
-runtime::GraphOptimizationOptions bark3_encoder_graph_options(runtime::GraphOptimizationBackend backend) {
-    auto options = runtime::graph_optimization_options_for_backend(backend);
-    if (backend == runtime::GraphOptimizationBackend::Cpu) {
-        // Allocation happens after optimization. ggml needs the view nodes to
-        // release their backing buffers at the correct last-use boundary.
-        options.elide_metadata_only_ops = false;
-        options.elide_noop_nodes = false;
-    }
-    return options;
-}
 namespace {
 constexpr int kSampleRate = 16000;
 
@@ -215,6 +205,13 @@ public:
         audio.samples.insert(audio.samples.begin(), kBark3InputPrefixSamples, 0.f);
         auto result = inner_->run(padded);
         remove_bark3_prefix_timestamps(result.word_timestamps, original_samples);
+        if (request.audio_input->sample_rate != kSampleRate) {
+            const double scale = static_cast<double>(request.audio_input->sample_rate) / kSampleRate;
+            for (auto & word : result.word_timestamps) {
+                word.span.start_sample = std::llround(word.span.start_sample * scale);
+                word.span.end_sample = std::llround(word.span.end_sample * scale);
+            }
+        }
         return result;
     }
 private:

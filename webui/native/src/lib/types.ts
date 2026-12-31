@@ -41,8 +41,13 @@ export interface CatalogEntry {
   session_options?: StringMap;
   request_options?: string[];
   required_request_options?: string[];
+  languages?: string[];
   builtin_voices?: string[];
   default_voice?: string;
+  added_timestamp?: number;
+  added_date?: string;
+  first_tag?: string | null;
+  tag_order?: number | null;
   // A model the server config defines under an id the catalog does not have.
   configured?: boolean;
 }
@@ -81,6 +86,7 @@ export interface LoadedModel {
 
 export interface ServerHealth {
   status: string;
+  version?: string;
   backend: string;
   models: number;
   ui: boolean;

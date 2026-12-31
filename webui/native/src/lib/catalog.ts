@@ -1,7 +1,15 @@
 import rawCatalog from '../../configs/models_catalog.json';
 import rawParams from '../../configs/model_params.json';
+import { modelHistory } from 'virtual:model-history';
 import type { CatalogEntry, InstallPackageChoice, ParamSpec } from './types';
 import type { ModelPackageSize } from './api';
+
+// First matching rule selects the catalog variants for configured paths.
+// Put path-specific variants before a family's default entry list.
+export const configuredModelVariants: Array<{ family: string; path?: RegExp; entryIds: string[] }> = [
+  { family: 'yue2', path: /yue2-rs-ftw-4\.6b-/i, entryIds: ['yue2-rs-ftw'] },
+  { family: 'yue2', entryIds: ['yue2'] }
+];
 
 // Static paths are display/install placeholders. Managed loads use the server's
 // model-local resolution, including both option scopes.
@@ -62,10 +70,20 @@ export const streamingFamilies = new Set(Object.values(specModules)
   .filter(spec => spec.modes?.includes("streaming")).map(spec => spec.family));
 
 const specsByFamily = new Map(Object.values(specModules).map((spec) => [spec.family, spec]));
+const historyByFamily = new Map(
+  Object.entries(specModules).flatMap(([filePath, spec]) => {
+    const fileName = filePath.split('/').pop() || '';
+    const stem = fileName.endsWith('.json') ? fileName.slice(0, -'.json'.length) : fileName;
+    const history = modelHistory[stem] || modelHistory[spec.family];
+    return history ? [[spec.family, history] as const] : [];
+  })
+);
 export const modelCapabilities = Object.fromEntries(Object.values(specModules).map(spec =>
   [spec.family, [...new Set(Object.values(spec.capabilities || {}).flat())]])) as Record<string, string[]>;
 const exposeAllGgufPackageFamilies = new Set([
-  'zonos2', 'zonos3',
+  'tinyasr', 'voxtream3', 'longcat_audiodit2', 'magenta_realtime_3',
+  'ace_music', 'gigaedge_tts', 'bs_roformer', 'qwen_audio_jev',
+  'zonos2', 'zonos3', 'zonos3_small',
   'fluid_speech', 'haas_asr', 'lfm_d1_omni', 'nemotron_transcribe', 'phonon2_asr',
   'pocket_tts_small', 'realtime_reuse', 'underdog_bark3', 'lfm3_audio',
   'ming3_tts',
@@ -73,9 +91,10 @@ const exposeAllGgufPackageFamilies = new Set([
   'latentsync',
   'xtts_v2',
   'canary_asr',
-  'cohere_asr',
+  'cohere_asr', 'cohere_asr2',
   'moss_transcribe_diarize',
   'confucius4_r2t2',
+  'fish_realtime',
   'audiosr',
   'controlfoley',
   'breeze_tts',
@@ -83,8 +102,10 @@ const exposeAllGgufPackageFamilies = new Set([
   'firered_audio',
   'fireredtts3',
   'irodori_tts',
+  'irodori_tts_v5', 'overtone', 'deformer',
   'kitten_tts2',
   'kokoro_tts',
+  'libra_tts',
   'meanvc2',
   'midashenglm_gen',
   'sanotts',
@@ -178,8 +199,15 @@ function exposedPackageRank(entry: PackageEntry, selectedId?: string): number {
   return 6;
 }
 
+// TinyASR filenames encode the pack before the precision, e.g. tinyasr-en-ru-uk-q4_0.gguf.
+export function tinyAsrPack(path: string): string {
+  return path.match(/(?:^|[/\\])tinyasr-([a-z-]+)-[a-z0-9_]+\.gguf$/i)?.[1].toLowerCase() ?? '';
+}
+
 function packageLabel(entry: PackageEntry): string {
-  if (entry.family === 'zonos3') return entry.display_name || entry.id;
+  if (entry.family === 'tinyasr') return entry.display_name!.replace('TinyASR ', '');
+  if (['fish_realtime', 'irodori_tts_v5', 'overtone', 'deformer'].includes(entry.family)) return entry.display_name || entry.id;
+  if (entry.family === 'zonos3' || entry.family === 'zonos3_small' || entry.family === 'cohere_asr2') return entry.display_name || entry.id;
   if (entry.family === 'pocket_tts_small') {
     return (entry.display_name || entry.id).replace('PocketTTS Small English ', '').replace(' GGUF', '');
   }
@@ -260,7 +288,7 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
   if (['maya1', 'gigaam_asr', 'samsone', 'sam_audio', 'tone_color_vc', 'moss_ttsd', 'moss_voicegen',
     'mossformer2', 'mulacover', 'moss_soundeffect', 'm5_tts',
     'ditto', 'talkinghead', 'kale_tts',
-    'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'smart_turn'].includes(entry.family)) {
+    'kugelaudio', 'crisperwhisper', 'index_echo', 'audio_flamingo', 'owsm', 'owsm_ctc', 'reuse', 'sidon', 'dialogue_sidon2', 'smart_turn'].includes(entry.family)) {
     const stem = (entry.download_id || '').replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '');
     return packages.filter((candidate) => candidate.family === entry.family && candidate.format === 'gguf' &&
       candidate.id.replace(/_(?:q8_0|q4_k|bf16|f16|f32|orig)(?:_codec_f16(?:_decode)?)?$/, '') === stem)
@@ -294,8 +322,10 @@ function installChoices(entry: CatalogEntry): InstallPackageChoice[] {
       }));
   }
   if (entry.family === 'yue2') {
+    const standalone = entry.download_id?.startsWith('yue2_rs_ftw_') === true;
     const related = packages.filter((candidate) =>
-      candidate.family === entry.family && candidate.format === 'gguf');
+      candidate.family === entry.family && candidate.format === 'gguf' &&
+      candidate.id.startsWith('yue2_rs_ftw_') === standalone);
     const order = new Map([
       ['yue2_main_q8_0', 0],
       ['yue2_main_q4_0', 1],
@@ -363,6 +393,7 @@ export const catalog = (rawCatalog.models as CatalogEntry[]).flatMap((entry) => 
   if (entry.download_id && choices.length === 0) return [];
   const installPackage = choices[0];
   const spec = specsByFamily.get(entry.family);
+  const history = historyByFamily.get(entry.family) || modelHistory[entry.family];
   return [{
     ...entry,
     display_name: englishUiText(entry.display_name_en, entry.display_name) || entry.id,
@@ -377,7 +408,11 @@ export const catalog = (rawCatalog.models as CatalogEntry[]).flatMap((entry) => 
     // A catalog entry may narrow the family's voices, e.g. one checkpoint of
     // a family that speaks with a single voice.
     builtin_voices: entry.builtin_voices ?? spec?.ui?.builtin_voices,
-    default_voice: entry.default_voice ?? spec?.ui?.default_voice
+    default_voice: entry.default_voice ?? spec?.ui?.default_voice,
+    added_timestamp: history?.added_timestamp,
+    added_date: history?.added_date,
+    first_tag: history?.first_tag,
+    tag_order: history?.tag_order
   }];
 });
 

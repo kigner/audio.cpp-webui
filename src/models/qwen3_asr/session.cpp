@@ -4,6 +4,7 @@
 #include "engine/framework/audio/chunking.h"
 #include "engine/framework/assets/weight_adapter.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/models/qwen3_forced_aligner/session.h"
 #include "engine/framework/runtime/registry.h"
@@ -65,6 +66,9 @@ Qwen3ASRPerfSettings perf_settings_from_options(const runtime::SessionOptions & 
     if (settings.offline_batch_size > 2) {
         throw std::runtime_error("qwen3_asr.offline_batch_size must be 1 or 2");
     }
+    if (const auto value = runtime::find_option(options.options, {"qwen3_asr.cpu_repack"})) {
+        settings.cpu_repack = runtime::parse_bool_option(*value, "qwen3_asr.cpu_repack");
+    }
     debug::trace_log_scalar("qwen3_asr.perf_mode", name);
     debug::trace_log_scalar("qwen3_asr.attention", std::string_view(!settings.attention ? "mixed" :
         *settings.attention == core::AttentionPreference::Auto ? "auto" :
@@ -74,6 +78,7 @@ Qwen3ASRPerfSettings perf_settings_from_options(const runtime::SessionOptions & 
         std::string_view(settings.kv_cache_type == GGML_TYPE_F16 ? "f16" : "f32"));
     debug::trace_log_scalar("qwen3_asr.kv_cache_alignment", settings.kv_cache_alignment);
     debug::trace_log_scalar("qwen3_asr.offline_batch_size", settings.offline_batch_size);
+    debug::trace_log_scalar("qwen3_asr.cpu_repack", settings.cpu_repack);
     return settings;
 }
 
@@ -313,6 +318,7 @@ Qwen3ASRSession::Qwen3ASRSession(
             key != "qwen3_asr.kv_cache_alignment" &&
             key != "qwen3_asr.offline_batch_size" &&
             key != "qwen3_asr.perf_mode" &&
+            key != "qwen3_asr.cpu_repack" &&
             key != "qwen3_asr.audio_encoder_graph_arena_mb" &&
             key != "qwen3_asr.thinker_prefill_graph_arena_mb" &&
             key != "qwen3_asr.thinker_decode_graph_arena_mb" &&
@@ -374,6 +380,13 @@ void Qwen3ASRSession::prepare(const runtime::SessionPreparationRequest & request
 }
 
 runtime::TaskResult Qwen3ASRSession::run(const runtime::TaskRequest & request) {
+    const auto wall_start = Clock::now();
+    auto result = run_offline_request(request);
+    debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start));
+    return result;
+}
+
+runtime::TaskResult Qwen3ASRSession::run_offline_request(const runtime::TaskRequest & request) {
     require_prepared("Qwen3 ASR run()");
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("Qwen3 ASR run() requires an offline session");
@@ -511,7 +524,7 @@ void Qwen3ASRSession::start_stream(const runtime::TaskRequest & request) {
         throw std::runtime_error("Qwen3 ASR start_stream() requires a streaming session");
     }
     if (request_return_timestamps(request)) {
-        throw std::runtime_error("Qwen3 ASR streaming does not support return_timestamps");
+        throw runtime::InvalidRequestError("Qwen3 ASR streaming does not support return_timestamps");
     }
     reset();
     streaming_request_ = request;
@@ -677,7 +690,9 @@ std::vector<runtime::TaskResult> Qwen3ASRSession::run_batch(const Qwen3ASRReques
     debug::timing_log_scalar("qwen3_asr.audio_encoder_ms", encoder_ms);
     debug::timing_log_scalar("qwen3_asr.thinker_ms", debug::elapsed_ms(thinker_start, thinker_end));
     debug::timing_log_scalar("qwen3_asr.postprocess_ms", postprocess_ms);
-    debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start, wall_end));
+    if (task_.mode == runtime::RunMode::Streaming) {
+        debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(wall_start, wall_end));
+    }
     return results;
 }
 
@@ -784,7 +799,7 @@ std::vector<Qwen3ASRSession::AudioChunkPlan> Qwen3ASRSession::audio_chunk_plan(c
         return {};
     }
     if (mode == engine::audio::AudioChunkMode::QuietEnergy) {
-        throw std::runtime_error("Qwen3 ASR does not support audio_chunk_mode=quiet_energy");
+        throw runtime::InvalidRequestError("Qwen3 ASR does not support audio_chunk_mode=quiet_energy");
     }
     const bool return_timestamps = request_return_timestamps(request);
     const auto & audio = *request.audio_input;
@@ -793,7 +808,7 @@ std::vector<Qwen3ASRSession::AudioChunkPlan> Qwen3ASRSession::audio_chunk_plan(c
         (mode == engine::audio::AudioChunkMode::Auto && return_timestamps)) {
         const auto seconds = engine::audio::parse_audio_chunk_seconds_override(request.options).value_or(15.0F);
         if (!(seconds > 0.0F)) {
-            throw std::runtime_error("Qwen3 ASR audio_chunk_seconds must be positive");
+            throw runtime::InvalidRequestError("Qwen3 ASR audio_chunk_seconds must be positive");
         }
         const auto options = engine::audio::VadAudioChunkOptions{
             static_cast<int64_t>(std::llround(static_cast<double>(seconds) * static_cast<double>(audio.sample_rate))),
@@ -813,7 +828,7 @@ std::vector<Qwen3ASRSession::AudioChunkPlan> Qwen3ASRSession::audio_chunk_plan(c
     }
     const auto seconds = engine::audio::parse_audio_chunk_seconds_override(request.options).value_or(return_timestamps ? 15.0F : 30.0F);
     if (!(seconds > 0.0F)) {
-        throw std::runtime_error("Qwen3 ASR audio_chunk_seconds must be positive");
+        throw runtime::InvalidRequestError("Qwen3 ASR audio_chunk_seconds must be positive");
     }
     const int64_t samples = static_cast<int64_t>(
         std::llround(static_cast<double>(seconds) * static_cast<double>(request.audio_input->sample_rate)));
@@ -885,7 +900,7 @@ Qwen3ASRRequest Qwen3ASRSession::make_request(const runtime::TaskRequest & reque
     if (const auto value = runtime::parse_int_option(request.options, {"max_tokens"})) {
         out.generation.max_new_tokens = *value;
         if (out.generation.max_new_tokens <= 0) {
-            throw std::runtime_error("Qwen3 ASR max_tokens must be positive");
+            throw runtime::InvalidRequestError("Qwen3 ASR max_tokens must be positive");
         }
     }
     if (const auto value = runtime::find_option(request.options, {"return_timestamps"})) {

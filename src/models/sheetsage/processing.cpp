@@ -1,4 +1,5 @@
 #include "engine/models/sheetsage/processing.h"
+#include "engine/framework/midi/midi_file.h"
 
 #include <algorithm>
 #include <array>
@@ -121,7 +122,7 @@ std::string note_to_abc(
     const std::string accidental = pitch_name.substr(1);
     const int accidental_number =
         accidental == "bb" ? -2 : accidental == "b" ? -1 : accidental == "#" ? 1 : accidental == "##" ? 2 : 0;
-    int octave = (midi - 60) / 12;
+    int octave = (midi - pitch_class - 60) / 12;
     if (pitch_class == 11 && accidental_number == -1) {
         ++octave;
     } else if (pitch_class == 0 && accidental_number == 1) {
@@ -173,13 +174,15 @@ std::string key_symbol_to_abc(std::string key) {
     if (colon != std::string::npos) {
         auto root = key.substr(0, colon);
         const auto mode = key.substr(colon + 1);
-        // The tokenizer uses sharp roots, including nonportable major keys.
+        // The tokenizer uses sharp roots. These are the key names the Python uses.
         if (mode == "major") {
             static const std::map<std::string, std::string> portable = {
-                {"A#", "Bb"}, {"D#", "Eb"}, {"G#", "Ab"},
+                {"A#", "Bb"}, {"C#", "Db"}, {"D#", "Eb"}, {"G#", "Ab"},
             };
             const auto it = portable.find(root);
             if (it != portable.end()) root = it->second;
+        } else if (mode == "minor" && root == "A#") {
+            root = "Bb";
         }
         return root + (mode == "minor" ? "m" : "");
     }
@@ -301,6 +304,69 @@ std::vector<TextInterval> interval_rows(
         std::remove_if(rows.begin(), rows.end(), [](const auto & row) { return row.end <= row.start; }),
         rows.end());
     return rows;
+}
+
+const std::map<std::string, std::vector<std::string>> kChordDegrees = {
+    {"maj", {"1", "3", "5"}}, {"min", {"1", "b3", "5"}}, {"aug", {"1", "3", "#5"}},
+    {"dim", {"1", "b3", "b5"}}, {"sus4", {"1", "4", "5"}}, {"sus4(b7)", {"1", "4", "5", "b7"}},
+    {"sus2", {"1", "2", "5"}}, {"7", {"1", "3", "5", "b7"}}, {"maj7", {"1", "3", "5", "7"}},
+    {"min7", {"1", "b3", "5", "b7"}}, {"minmaj7", {"1", "b3", "5", "7"}}, {"maj6", {"1", "3", "5", "6"}},
+    {"min6", {"1", "b3", "5", "6"}}, {"dim7", {"1", "b3", "b5", "bb7"}}, {"hdim7", {"1", "b3", "b5", "b7"}},
+};
+
+// chord_spelling_sheetsage2.py: picks the root name that keeps the chord tones closest to the key.
+std::string correct_chord_spelling(const std::string & label, const std::string & key) {
+    const auto colon = label.find(':');
+    if (colon == std::string::npos) {
+        return label;
+    }
+    auto quality = label.substr(colon + 1);
+    quality = quality.substr(0, quality.find('/'));
+    const auto root = std::find(kChromaticSharps.begin(), kChromaticSharps.end(), label.substr(0, colon));
+    if (root == kChromaticSharps.end() || kChordDegrees.count(quality) == 0) {
+        return label;
+    }
+    const int root_pitch = static_cast<int>(root - kChromaticSharps.begin());
+    constexpr std::array<int, 7> natural = {0, 2, 4, 5, 7, 9, 11};
+    // C D E F G A B on the circle of fifths, counted from C; also MAJOR_SCALE_FIFTHS, the degrees 1-7.
+    constexpr std::array<int, 7> fifths = {0, 2, 4, -1, 1, 3, 5};
+    const int key_pos = key_accidental_count(key_symbol_to_abc(key));
+    std::string best_root;
+    int best_score = 0;
+    for (size_t letter = 0; letter < natural.size(); ++letter) {
+        const int accidental = (root_pitch - natural[letter] + 18) % 12 - 6;
+        const int root_pos = fifths[letter] + accidental * 7;
+        int score = 0;
+        for (const auto & degree : kChordDegrees.at(quality)) {
+            const int alteration = static_cast<int>(std::count(degree.begin(), degree.end(), '#')) -
+                static_cast<int>(std::count(degree.begin(), degree.end(), 'b'));
+            const int tone_pos = root_pos + fifths[static_cast<size_t>(degree.back() - '1')] + alteration * 7;
+            const int relative_pos = std::max(std::abs(tone_pos - (key_pos + 2)) - 3, 0);
+            score += degree == "1" ? relative_pos * 2 : relative_pos;  // root matters more
+        }
+        if (best_root.empty() || score < best_score) {
+            best_score = score;
+            best_root = std::string(1, "CDEFGAB"[letter]) +
+                std::string(static_cast<size_t>(std::abs(accidental)), accidental < 0 ? 'b' : '#');
+        }
+    }
+    return best_root + label.substr(colon);
+}
+
+// Each chord takes the key at its middle.
+std::vector<TextInterval> correct_chord_rows(
+    std::vector<TextInterval> chords,
+    const std::vector<TextInterval> & keys) {
+    for (auto & chord : chords) {
+        size_t key = 0;
+        while (key + 1 < keys.size() && keys[key].end < (chord.start + chord.end) / 2.0) {
+            ++key;
+        }
+        if (!keys.empty()) {
+            chord.value = correct_chord_spelling(chord.value, keys[key].value);
+        }
+    }
+    return chords;
 }
 
 std::vector<NotationMeasure> infer_measures(const std::vector<BeatRow> & beats) {
@@ -779,6 +845,63 @@ SheetSage2Note sheetsage2_note_from_pitch_duration(int pitch_id, int64_t duratio
     };
 }
 
+std::vector<std::byte> events_to_midi(const std::vector<SheetSage2Event> & events, double duration) {
+    // Playback uses the original timestamps, before ABC quantization and overlap clipping.
+    std::vector<midi::MidiNote> notes;
+    for (const auto & event : events) {
+        for (size_t i = 0; i < event.notes.size(); ++i) {
+            const auto & note = event.notes[i];
+            const double end = std::min<double>(duration, event.note_end_times.at(i));
+            if (end > event.time) {
+                notes.push_back({false, 0, event.time, end, note.pitch, note.track == 0 ? "Vocal" : "Ins"});
+            }
+        }
+    }
+
+    // SheetSage2 playback voices the inversion bass below the chord and
+    // rearticulates sustained chords on downbeats.
+    const auto beats = rhythm_rows(events);
+    auto beat = beats.begin();
+    for (const auto & chord : interval_rows(events, "chord", duration)) {
+        if (chord.value == "N") continue;
+        const auto colon = chord.value.find(':');
+        const auto slash = chord.value.find('/');
+        const auto root = std::find(kChromaticSharps.begin(), kChromaticSharps.end(), chord.value.substr(0, colon));
+        if (root == kChromaticSharps.end()) throw std::runtime_error("Invalid SheetSage2 chord root");
+        const int pitch = static_cast<int>(root - kChromaticSharps.begin());
+        const auto quality = chord.value.substr(colon + 1, slash - colon - 1);
+        const auto semitones = [](const std::string & degree) {
+            constexpr std::array<int, 7> natural = {0, 2, 4, 5, 7, 9, 11};
+            return natural.at(degree.back() - '1') + std::count(degree.begin(), degree.end(), '#') -
+                   std::count(degree.begin(), degree.end(), 'b');
+        };
+        const int bass = slash == std::string::npos ? 0 : semitones(chord.value.substr(slash + 1));
+        std::array<bool, 12> tones{};
+        tones.at(bass) = true;
+        for (const auto & degree : kChordDegrees.at(quality)) tones.at(semitones(degree)) = true;
+        double start = chord.start;
+        const auto play = [&](double end) {
+            if (end <= start) return;
+            notes.push_back({false, 0, start, end, 36 + (pitch + bass) % 12, "Chords", 48});
+            for (int i = 0; i < 12; ++i) {
+                if (tones[i]) notes.push_back({false, 0, start, end, 48 + pitch + i, "Chords", 48});
+            }
+            start = end;
+        };
+        const double end = std::min(duration, chord.end);
+        while (beat != beats.end() && beat->time < end) {
+            if (beat->beat == 1) play(beat->time);
+            ++beat;
+        }
+        play(end);
+    }
+    midi::MidiFileOptions options;
+    options.ticks_per_beat = 960;
+    options.preserve_note_events = true;
+    options.separate_named_tracks = true;
+    return midi::write_standard_midi_file(notes, options);
+}
+
 std::string events_to_abc(const std::vector<SheetSage2Event> & events, double duration) {
     auto beats = rhythm_rows(events);
     if (beats.size() < 2) {
@@ -823,7 +946,7 @@ std::string events_to_abc(const std::vector<SheetSage2Event> & events, double du
         unit_denominator = std::lcm(unit_denominator, measure.abc_denominator * 4);
     }
     const auto key_rows = interval_rows(events, "key", duration);
-    const auto chord_rows = interval_rows(events, "chord", duration);
+    const auto chord_rows = correct_chord_rows(interval_rows(events, "chord", duration), key_rows);
     const auto structure_rows = interval_rows(events, "structure", duration);
     auto keys = fill_text_intervals(
         key_rows,

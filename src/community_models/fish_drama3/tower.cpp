@@ -1,5 +1,7 @@
 #include "engine/community_models/fish_drama3/tower.h"
 #include "prefill_snapshot.h"
+#include "lora.h"
+#include "engine/framework/runtime/lora_runtime.h"
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/prepared_graph.h"
@@ -25,6 +27,7 @@ struct ContextDeleter {
 };
 
 struct LayerWeights {
+    runtime::LoraProjection qkv_lora, output_lora;
     ggml_tensor * embedding = nullptr;
     ggml_tensor * enorm = nullptr;
     ggml_tensor * hnorm = nullptr;
@@ -102,7 +105,10 @@ class Drama3Tower::Impl {
 public:
     Impl(std::shared_ptr<const assets::TensorSource> source, Drama3TowerConfig config,
          core::ExecutionContext & execution, int64_t capacity, size_t prefill_cache_bytes)
-        : config_(std::move(config)), execution_(execution), capacity_(capacity), prefill_cache_budget_(prefill_cache_bytes) {
+        : config_(std::move(config)), execution_(execution), capacity_(capacity),
+          lora_(execution.backend(), {config_.lora, config_.lora_root, config_.lora_max_rank, config_.lora_scale, true},
+                read_tower_lora),
+          prefill_cache_budget_(prefill_cache_bytes) {
         const auto & c = config_;
         if (!source || capacity <= 0 || c.hidden_size <= 0 || c.heads <= 0 || c.kv_heads <= 0 ||
             c.heads % c.kv_heads || c.shared_layers <= 0 || c.residual_layers != 9 ||
@@ -148,9 +154,14 @@ public:
             w.down = load(transformer + ".feed_forward.w2.weight", {c.hidden_size, c.intermediate_size});
             if (!shared) w.head = load("audio_decoder_mtp.heads." + std::to_string(local_index) + ".weight",
                                       {c.codebook_size, c.hidden_size});
+            const auto attention = std::string(shared ? "shared_layers." : "residual_layers.") +
+                std::to_string(local_index) + ".transformer_layer.attention.";
+            w.qkv_lora = lora_.bind(*store_, attention + "wqkv", w.qkv);
+            w.output_lora = lora_.bind(*store_, attention + "wo", w.output);
             layers_.push_back(w);
         }
         store_->upload();
+        lora_.finish_binding();
         ggml_init_params params{1024 * 1024, nullptr, true};
         cache_context_.reset(ggml_init(params));
         for (auto & layer : layers_) {
@@ -171,6 +182,8 @@ public:
         graphs_.clear();
         if (cache_buffer_) ggml_backend_buffer_free(cache_buffer_);
     }
+
+    void select_lora(const std::string & id) { lora_.select(id); }
 
     void reset() { ggml_backend_buffer_clear(cache_buffer_, 0); }
 
@@ -278,6 +291,15 @@ public:
         for (int32_t code : codes) {
             if (code < 0 || code >= config_.codebook_size) throw std::runtime_error("Drama 3 code is outside the codebook");
         }
+        // On CUDA the inputs go up on the backend's stream behind the previous layer; the compute below orders after them,
+        // and the host buffers stay alive until the reads at the end have synchronized. Other backends (Vulkan stages every
+        // copy of unpinned host memory and synchronizes) keep the synchronous upload.
+        auto * backend = execution_.backend();
+        const bool queued = execution_.backend_type() == core::BackendType::Cuda;
+        const auto upload = [&](ggml_tensor * tensor, const void * data, size_t bytes) {
+            if (queued) ggml_backend_tensor_set_async(backend, tensor, data, 0, bytes);
+            else ggml_backend_tensor_set(tensor, data, 0, bytes);
+        };
         std::unique_ptr<LayerGraph> temporary;
         LayerGraph * graph = nullptr;
         if (steps == 1) {
@@ -287,18 +309,18 @@ public:
             temporary = build_graph(layer, steps);
             graph = temporary.get();
         }
-        ggml_backend_tensor_set(graph->hidden, hidden.data(), 0, hidden.size() * sizeof(float));
-        ggml_backend_tensor_set(graph->codes, codes.data(), 0, codes.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(graph->label_mask, masks.data(), 0, masks.size() * sizeof(float));
+        upload(graph->hidden, hidden.data(), hidden.size() * sizeof(float));
+        upload(graph->codes, codes.data(), codes.size() * sizeof(int32_t));
+        upload(graph->label_mask, masks.data(), masks.size() * sizeof(float));
+        std::vector<float> zero;
         if (graph->extra) {
-            std::vector<float> zero;
             if (extra.empty()) zero.resize(hidden.size(), 0.0F);
             const auto & values = extra.empty() ? zero : extra;
-            ggml_backend_tensor_set(graph->extra, values.data(), 0, values.size() * sizeof(float));
+            upload(graph->extra, values.data(), values.size() * sizeof(float));
         }
         std::vector<int32_t> positions(static_cast<size_t>(steps));
         for (int64_t row = 0; row < steps; ++row) positions[row] = static_cast<int32_t>(position + row);
-        ggml_backend_tensor_set(graph->positions, positions.data(), 0, positions.size() * sizeof(int32_t));
+        upload(graph->positions, positions.data(), positions.size() * sizeof(int32_t));
         std::vector<ggml_fp16_t> attention_mask(static_cast<size_t>(capacity_ * steps));
         const auto negative_infinity = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int64_t row = 0; row < steps; ++row) {
@@ -306,7 +328,7 @@ public:
                 attention_mask[row * capacity_ + key] = key <= position + row ? ggml_fp32_to_fp16(0) : negative_infinity;
             }
         }
-        ggml_backend_tensor_set(graph->attention_mask, attention_mask.data(), 0, attention_mask.size() * sizeof(ggml_fp16_t));
+        upload(graph->attention_mask, attention_mask.data(), attention_mask.size() * sizeof(ggml_fp16_t));
         graph->prepared.compute();
         Drama3TowerOutput result;
         result.hidden = core::read_tensor_f32(graph->output);
@@ -470,7 +492,8 @@ private:
         auto * mixed = ggml_mul_mat(ctx, w.eh, ggml_concat(ctx,
             gemma_norm(ctx, embedding, w.enorm, c.norm_eps),
             gemma_norm(ctx, hidden, w.hnorm, c.norm_eps), 0));
-        auto * qkv = ggml_mul_mat(ctx, w.qkv, gemma_norm(ctx, mixed, w.input_norm, c.norm_eps));
+        auto * normalized = gemma_norm(ctx, mixed, w.input_norm, c.norm_eps);
+        auto * qkv = w.qkv_lora.apply(ctx, normalized, ggml_mul_mat(ctx, w.qkv, normalized));
         const int64_t query_width = c.heads * c.head_dim;
         const int64_t kv_width = c.kv_heads * c.head_dim;
         auto * query = ggml_reshape_3d(ctx, columns(ctx, qkv, 0, query_width), c.head_dim, c.heads, steps);
@@ -490,7 +513,7 @@ private:
         ggml_flash_attn_ext_set_prec(attended, GGML_PREC_F32);
         attended = ggml_reshape_2d(ctx, attended, query_width, steps);
         attended = ggml_mul(ctx, attended, ggml_sigmoid(ctx, gate));
-        auto * x = ggml_add(ctx, mixed, ggml_mul_mat(ctx, w.output, attended));
+        auto * x = ggml_add(ctx, mixed, w.output_lora.apply(ctx, attended, ggml_mul_mat(ctx, w.output, attended)));
         auto * normed = gemma_norm(ctx, x, w.post_norm, c.norm_eps);
         auto * ff = ggml_mul(ctx, ggml_silu(ctx, ggml_mul_mat(ctx, w.gate, normed)), ggml_mul_mat(ctx, w.up, normed));
         return gemma_norm(ctx, ggml_add(ctx, x, ggml_mul_mat(ctx, w.down, ff)), w.final_norm, c.norm_eps);
@@ -561,6 +584,7 @@ private:
     std::vector<float> code_embeddings_;
     std::unique_ptr<core::BackendWeightStore> store_;
     std::vector<LayerWeights> layers_;
+    runtime::LoraRuntime lora_;
     std::unique_ptr<ggml_context, ContextDeleter> cache_context_;
     ggml_backend_buffer_t cache_buffer_ = nullptr;
     std::vector<std::unique_ptr<LayerGraph>> graphs_;
@@ -575,6 +599,7 @@ Drama3Tower::Drama3Tower(std::shared_ptr<const assets::TensorSource> weights,
                          Drama3TowerConfig config, core::ExecutionContext & execution, int64_t cache_steps, size_t prefill_cache_bytes)
     : impl_(std::make_unique<Impl>(std::move(weights), std::move(config), execution, cache_steps, prefill_cache_bytes)) {}
 Drama3Tower::~Drama3Tower() = default;
+void Drama3Tower::select_lora(const std::string & id) { impl_->select_lora(id); }
 void Drama3Tower::reset() { impl_->reset(); }
 void Drama3Tower::release_prefill_graphs() { impl_->release_prefill_graphs(); }
 void Drama3Tower::mix_backbone_embeddings(std::vector<float> & embeddings, const std::vector<Drama3Frame> & frames) const {

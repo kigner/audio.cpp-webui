@@ -51,7 +51,7 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 
 #define AUDIOCPP_ABI_VERSION_MAJOR 0
-#define AUDIOCPP_ABI_VERSION_MINOR 4
+#define AUDIOCPP_ABI_VERSION_MINOR 8
 #define AUDIOCPP_ABI_VERSION_PATCH 0
 
 /* Packed as (major << 16) | (minor << 8) | patch. A caller built against a
@@ -76,7 +76,8 @@ typedef enum audiocpp_status {
     AUDIOCPP_ERR_RUNTIME = 4,
     AUDIOCPP_ERR_OUT_OF_MEMORY = 5,
     AUDIOCPP_ERR_OUT_OF_RANGE = 6,
-    AUDIOCPP_ERR_NOT_AVAILABLE = 7
+    AUDIOCPP_ERR_NOT_AVAILABLE = 7,
+    AUDIOCPP_ERR_CANCELLED = 8
 } audiocpp_status;
 
 /* Detail for the most recent failure on this thread. Read it immediately after
@@ -284,6 +285,23 @@ AUDIOCPP_API void            audiocpp_session_free(audiocpp_session * session);
 
 AUDIOCPP_API const char * audiocpp_session_family(const audiocpp_session * session);
 
+/* Added in ABI 0.6. Reports the concrete primary backend and device selected
+ * for this session. When created with backend "best", this returns the
+ * resolved backend ("cuda", "hip", "vulkan", "metal", "webgpu", "sycl", or
+ * "cpu") rather than "best"; "rocm" is normalized to "hip". Individual model
+ * families may still run auxiliary stages on CPU by design.
+ *
+ * Every out parameter is optional -- pass NULL for anything you don't want.
+ * Returned strings are BORROWED and stay valid until `session` is freed;
+ * unavailable string fields come back as "" rather than NULL.
+ * Returns AUDIOCPP_ERR_INVALID_ARGUMENT if `session` is NULL, or
+ * AUDIOCPP_ERR_NOT_AVAILABLE if the session has no backend metadata. */
+AUDIOCPP_API audiocpp_status audiocpp_session_backend(const audiocpp_session * session,
+                                                      const char ** out_backend,
+                                                      int * out_device,
+                                                      const char ** out_device_name,
+                                                      const char ** out_device_description);
+
 /* Optional. audiocpp_session_run() and audiocpp_stream_start() always prepare
  * with the request they are about to run -- preparation carries the input
  * length, so a session prepared for one request must not run another. Call this
@@ -295,6 +313,66 @@ AUDIOCPP_API audiocpp_status audiocpp_session_prepare(audiocpp_session * session
 AUDIOCPP_API audiocpp_status audiocpp_session_run(audiocpp_session * session,
                                                   const audiocpp_request * request,
                                                   audiocpp_result ** out_result);
+
+/* Added in ABI 0.7. Returns 1 when `session` is an offline session that
+ * supports native batching (IBatchedOfflineVoiceTaskSession), and 0 otherwise
+ * (including when `session` is NULL or created in streaming mode). */
+AUDIOCPP_API int audiocpp_session_supports_batch(const audiocpp_session * session);
+
+/* Added in ABI 0.7. Executes `count` requests as a single native offline batch.
+ * `out_results` must have space for `count` result handles; on entry any
+ * non-NULL `out_results` entries are zeroed to NULL. On AUDIOCPP_OK, each
+ * `out_results[i]` holds an owned result for `requests[i]` that the caller
+ * must free with audiocpp_result_free(). On failure, no handles are leaked and
+ * `out_results[0..count-1]` remain NULL.
+ *
+ * Returns AUDIOCPP_ERR_NOT_AVAILABLE when `session` is in streaming mode or
+ * does not implement native offline batching. When `count` is 0 on a batch-
+ * capable offline session, returns AUDIOCPP_OK without executing. */
+AUDIOCPP_API audiocpp_status audiocpp_session_run_batch(
+    audiocpp_session * session,
+    const audiocpp_request * const * requests,
+    size_t count,
+    audiocpp_result ** out_results);
+
+/* Added in ABI 0.7. Synchronous callback invoked once per completed item in
+ * audiocpp_session_run_batch_callback(). `index` is the item's 0-based position
+ * in `requests` (items may complete out of order depending on the model).
+ *
+ * The `result` pointer is BORROWED and valid only for the duration of that
+ * callback invocation; do not call audiocpp_result_free() on it. Copy any audio,
+ * text, or metadata you intend to keep. */
+typedef void (*audiocpp_batch_result_callback)(size_t index,
+                                               const audiocpp_result * result,
+                                               void * user_data);
+
+/* Added in ABI 0.7. Executes `count` requests as a single native offline batch
+ * and delivers each completed item to `callback` as soon as the session
+ * produces it. Returns AUDIOCPP_ERR_INVALID_ARGUMENT if `session` or `callback`
+ * is NULL (or if `count` > 0 and `requests` or any `requests[i]` is NULL), and
+ * AUDIOCPP_ERR_NOT_AVAILABLE if `session` is in streaming mode or does not
+ * implement native offline batching. */
+AUDIOCPP_API audiocpp_status audiocpp_session_run_batch_callback(
+    audiocpp_session * session,
+    const audiocpp_request * const * requests,
+    size_t count,
+    audiocpp_batch_result_callback callback,
+    void * user_data);
+
+/* ------------------------------------------------------------------ */
+/* Cancellation                                                        */
+/* ------------------------------------------------------------------ */
+
+/* Added in ABI 0.8. Ask one session's active offline run to stop.
+ * This function is safe to call from another thread while the session's run
+ * is active.
+ * Returns AUDIOCPP_ERR_INVALID_ARGUMENT for NULL; otherwise AUDIOCPP_OK.
+ * Cancellation is per session and is a no-op before or after a run.
+ * A stopped run returns AUDIOCPP_ERR_CANCELLED and no result.
+ * Streaming and native batch runs are not covered.
+ * After a stop, the caller must discard the session; the model may be
+ * retained. */
+AUDIOCPP_API audiocpp_status audiocpp_cancel_session(audiocpp_session * session);
 
 /* ------------------------------------------------------------------ */
 /* Request                                                             */
@@ -501,8 +579,9 @@ AUDIOCPP_API audiocpp_status audiocpp_result_artifact_meta(const audiocpp_result
 /* ------------------------------------------------------------------ */
 /* Streaming                                                           */
 /* ------------------------------------------------------------------ */
-/* Pull-based, mirroring IStreamingVoiceTaskSession. No callback crosses the
- * FFI boundary. Requires a session created with mode "streaming". */
+/* Pull-based by default, with an optional synchronous event callback
+ * (`audiocpp_stream_set_event_callback`) for push-based streaming sessions
+ * such as TTS. Requires a session created with mode "streaming". */
 
 typedef enum audiocpp_stream_input_kind {
     AUDIOCPP_STREAM_INPUT_NONE = 0,
@@ -521,6 +600,21 @@ AUDIOCPP_API audiocpp_status audiocpp_stream_policy(const audiocpp_session * ses
                                                     audiocpp_stream_output_kind * out_output,
                                                     int64_t * out_preferred_chunk_samples,
                                                     double * out_preferred_chunk_seconds);
+
+typedef void (*audiocpp_stream_event_callback)(const audiocpp_event * event,
+                                               void * user_data);
+
+/* Registers a synchronous callback for streaming sessions that push events
+ * (such as TTS frame streaming). Pass NULL for callback to clear any
+ * previously registered sink.
+ *
+ * The `event` pointer passed to the callback is BORROWED and valid only for
+ * the duration of that callback invocation; do not call audiocpp_event_free()
+ * on it. Copy any audio or metadata you intend to keep. */
+AUDIOCPP_API audiocpp_status audiocpp_stream_set_event_callback(
+    audiocpp_session * session,
+    audiocpp_stream_event_callback callback,
+    void * user_data);
 
 /* request may be NULL. Resets any stream already in flight. */
 AUDIOCPP_API audiocpp_status audiocpp_stream_start(audiocpp_session * session,

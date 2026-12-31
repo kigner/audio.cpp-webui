@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "family": "redimnet",
+  "display_name": "ReDimNet2+ LMFT",
+  "description": "192-dimensional speaker embeddings for single-speaker audio.",
+  "category": "audio_tools",
+  "status": "experimental",
+  "tasks": [
+    "speaker"
+  ],
+  "modes": [
+    "offline"
+  ],
+  "languages": [
+    "language_agnostic"
+  ],
+  "capabilities": {
+    "speaker": [
+      "speaker_embedding"
+    ]
+  },
+  "runtime": {
+    "tags": [
+      "gguf"
+    ]
+  },
+  "options": {
+    "request": [],
+    "session": [],
+    "load": []
+  },
+  "package_defaults": {
+    "download": {
+      "kind": "huggingface_snapshot",
+      "repo": "audio-cpp/audio.cpp-gguf",
+      "revision": "main",
+      "gated": false
+    }
+  },
+  "packages": [
+    {
+      "id": "redimnet_f32",
+      "display_name": "ReDimNet2+ LMFT F32 GGUF",
+      "default": true,
+      "format": "gguf",
+      "precision": "f32",
+      "target_directory": "ReDimNet2-Plus-LMFT-GGUF",
+      "files": [
+        "ReDimNet2-Plus-LMFT-GGUF/redimnet2-plus-lmft-f32.gguf"
+      ],
+      "strip_prefix": "ReDimNet2-Plus-LMFT-GGUF"
+    }
+  ],
+  "dependencies": [],
+  "ui": {
+    "tags": [
+      "GGUF"
+    ],
+    "docs": [
+      "docs/models/speaker_encoders.md"
+    ],
+    "recommended_package": "redimnet_f32"
+  },
+  "sources": [
+    {
+      "format": "gguf",
+      "roots": {
+        "model": ".",
+        "weights": "$gguf"
+      },
+      "files": {
+        "config": "model:config.json"
+      },
+      "tensors": {
+        "weights": "weights:"
+      }
+    }
+  ]
+}

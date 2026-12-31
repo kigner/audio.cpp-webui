@@ -64,14 +64,19 @@ NormWeights load_norm(core::BackendWeightStore & store, const assets::TensorSour
 
 DitAttentionWeights load_attention(core::BackendWeightStore & store, const assets::TensorSource & source,
     const DitAttentionNames & names, assets::TensorStorageType storage, int64_t layer, bool autocast,
-    core::BackendType backend, bool self) {
+    core::BackendType backend, bool self, ggml_prec query_precision) {
     DitAttentionWeights out;
     out.output = load_projection(store, source, names.output, storage, layer, autocast, backend);
     out.query_norm = load_norm(store, source, names.query_norm, layer);
     out.key_norm = load_norm(store, source, names.key_norm, layer);
+    if (query_precision != GGML_PREC_DEFAULT && query_precision != GGML_PREC_F32)
+        throw std::runtime_error("DiT query projection precision must be DEFAULT or F32");
+    const bool f32_query = query_precision == GGML_PREC_F32;
+    if (f32_query && (!names.qkv.weight.empty() || !names.qkv_parts.empty()))
+        throw std::runtime_error("DiT F32 query projection requires separate query weights");
     out.qkv = load_projection(store, source, names.qkv, storage, layer, autocast, backend);
     out.kv = load_projection(store, source, names.kv, storage, layer, autocast, backend);
-    if (self && (autocast || !names.qkv_parts.empty()) && names.qkv.weight.empty()) {
+    if (self && !f32_query && (autocast || !names.qkv_parts.empty()) && names.qkv.weight.empty()) {
         const auto parts = names.qkv_parts.empty() ? std::vector<DitLinearNames>{names.query, names.key, names.value} : names.qkv_parts;
         const auto q = expand_layer(parts.front().weight, layer);
         const auto shape = source.require_metadata(q).shape;
@@ -100,7 +105,8 @@ DitAttentionWeights load_attention(core::BackendWeightStore & store, const asset
             out.qkv.bias = store.make_f32(TensorShape::from_dims({width}), std::move(bias));
         }
     } else {
-        out.query = load_projection(store, source, names.query, storage, layer, autocast, backend);
+        out.query = load_projection(store, source, names.query,
+            f32_query ? assets::TensorStorageType::F32 : storage, layer, f32_query ? false : autocast, backend);
         out.key = load_projection(store, source, names.key, storage, layer, autocast, backend);
         out.value = load_projection(store, source, names.value, storage, layer, autocast, backend);
     }
@@ -108,9 +114,15 @@ DitAttentionWeights load_attention(core::BackendWeightStore & store, const asset
 }
 
 TensorValue project(core::ModuleBuildContext & ctx, TensorValue input, LinearWeights weights,
-    const DitConfig & config, bool autocast) {
+    const DitConfig & config, bool autocast, ggml_prec precision = GGML_PREC_DEFAULT) {
     LinearConfig linear{weights.weight.shape.dims[1], weights.weight.shape.dims[0], weights.bias.has_value(), config.projection_precision};
-    if (autocast && config.projection_type == DitProjectionType::Bf16Autocast) {
+    if (precision == GGML_PREC_F32) {
+        linear.precision = GGML_PREC_F32;
+        if (input.type != GGML_TYPE_F32)
+            input = core::wrap_tensor(ggml_cast(ctx.ggml, input.tensor, GGML_TYPE_F32), input.shape, GGML_TYPE_F32);
+        linear.metal_f32_activation_lowering = ctx.backend_type == core::BackendType::Metal;
+        linear.vulkan_f32_activation_lowering = ctx.backend_type == core::BackendType::Vulkan;
+    } else if (autocast && config.projection_type == DitProjectionType::Bf16Autocast) {
         if (!ggml_is_quantized(weights.weight.type) && weights.weight.type != GGML_TYPE_BF16)
             weights.weight = core::wrap_tensor(ggml_cast(ctx.ggml, weights.weight.tensor, GGML_TYPE_BF16), weights.weight.shape, GGML_TYPE_BF16);
         if (ggml_is_quantized(weights.weight.type) || ctx.backend_type == core::BackendType::Metal) {
@@ -148,9 +160,12 @@ TensorValue build_condition(core::ModuleBuildContext & ctx, const DitForwardInpu
 }
 
 TensorValue norm(core::ModuleBuildContext & ctx, const TensorValue & input,
-    const NormWeights & weights, const DitConfig & config) {
+    const NormWeights & weights, const DitConfig & config,
+    std::optional<DitNormalization> override_kind = std::nullopt) {
+    const auto kind = override_kind.value_or(config.normalization);
+    if (kind == DitNormalization::None) return input;
     NormConfig c{config.hidden_size, config.norm_eps, weights.weight.has_value(), weights.bias.has_value()};
-    return config.normalization == DitNormalization::Rms
+    return kind == DitNormalization::Rms
         ? RMSNormModule(c).build(ctx, input, weights) : LayerNormModule(c).build(ctx, input, weights);
 }
 
@@ -174,8 +189,9 @@ TensorValue attention(core::ModuleBuildContext & ctx, const TensorValue & input,
     // The ordinary flash and explicit paths retain canonical projected heads.
     const bool preserve_views = c.lowering == ScaledDotProductAttentionLowering::FlashPreserveViews;
     const bool self = !context.valid() && cache == nullptr;
+    const bool rotary = c.rotary.dimensions > 0;
     const auto * rope_factors = weights.rope_frequency_factors.valid() ? &weights.rope_frequency_factors : nullptr;
-    if (self && !prefix && !current && !attention_mask.valid() && !rope_factors && !c.differential && c.lowering != ScaledDotProductAttentionLowering::Explicit && weights.query.weight.valid() && c.qk_norm == DitQKNorm::None && c.rotary.dimensions == c.head_dim) {
+    if (self && c.query_projection_precision == GGML_PREC_DEFAULT && !prefix && !current && !attention_mask.valid() && !rope_factors && !c.differential && c.lowering != ScaledDotProductAttentionLowering::Explicit && weights.query.weight.valid() && c.qk_norm == DitQKNorm::None && c.rotary.dimensions == c.head_dim) {
         ProjectedGroupedSelfAttentionConfig a;
         a.hidden_size = config.hidden_size; a.attention_heads = c.heads; a.kv_heads = c.kv_heads;
         a.head_dim = c.head_dim; a.use_bias = weights.query.bias.has_value();
@@ -198,7 +214,7 @@ TensorValue attention(core::ModuleBuildContext & ctx, const TensorValue & input,
             k_diff = SliceModule({2, 2 * width + 2 * kv_width, kv_width}).build(ctx, packed);
         }
     } else {
-        q = project(ctx, input, weights.query, config, true);
+        q = project(ctx, input, weights.query, config, true, c.query_projection_precision);
         if (c.differential) {
             q_diff = SliceModule({2, c.heads * c.head_dim, c.heads * c.head_dim}).build(ctx, q);
             q = SliceModule({2, 0, c.heads * c.head_dim}).build(ctx, q);
@@ -225,14 +241,20 @@ TensorValue attention(core::ModuleBuildContext & ctx, const TensorValue & input,
     };
     q = normalize(q, weights.query_norm, c.heads);
     q = heads(ctx, q, c.heads, c.head_dim, preserve_views);
-    if (self && c.rotary.dimensions > 0) q = RoPEModule(c.rotary).build(ctx, q, positions, rope_factors);
+    if (rotary) q = RoPEModule(c.rotary).build(ctx, q, positions, rope_factors);
     q = TransposeModule({{0, 2, 1, 3}, 4}).build(ctx, q);
     if (cache) { k = cache->key; v = cache->value; k_diff = cache->differential_key; }
     else {
         k = normalize(k, weights.key_norm, c.kv_heads);
         k = heads(ctx, k, c.kv_heads, c.head_dim, preserve_views);
         v = heads(ctx, v, c.kv_heads, c.head_dim, preserve_views);
-        if (self && c.rotary.dimensions > 0) k = RoPEModule(c.rotary).build(ctx, k, positions, rope_factors);
+        if (rotary) {
+            auto key_positions = positions;
+            if (!self) key_positions = core::wrap_tensor(ggml_cast(ctx.ggml,
+                ggml_arange(ctx.ggml, 0, static_cast<float>(k.shape.dims[1]), 1), GGML_TYPE_I32),
+                TensorShape::from_dims({k.shape.dims[1]}), GGML_TYPE_I32);
+            k = RoPEModule(c.rotary).build(ctx, k, key_positions, rope_factors);
+        }
         k = TransposeModule({{0, 2, 1, 3}, 4}).build(ctx, k);
         v = TransposeModule({{0, 2, 1, 3}, 4}).build(ctx, v);
     }
@@ -346,16 +368,17 @@ DitWeights load_dit_weights(core::BackendWeightStore & store, const assets::Tens
         w.feed_forward_scale = load_projection(store, source, names.layer.feed_forward_scale, scalar_storage, layer, false, backend);
         w.self_norm = load_norm(store, source, names.layer.self_norm, layer);
         auto cross_names = names.layer.cross_attention;
-        const bool fold_query = autocast && storage == assets::TensorStorageType::Native &&
+        const bool cross_normalization = config.cross_normalization.value_or(config.normalization) != DitNormalization::None;
+        const bool fold_query = config.cross_attention.query_projection_precision == GGML_PREC_DEFAULT && cross_normalization && autocast && storage == assets::TensorStorageType::Native &&
             !cross_names.query.weight.empty() && !cross_names.query.bias.empty() &&
             !names.layer.cross_norm.weight.empty() && !names.layer.cross_norm.bias.empty() &&
             assets::resolve_tensor_storage_type(source, expand_layer(cross_names.query.weight, layer), storage) == assets::TensorStorageType::BF16;
         if (fold_query) cross_names.query = {};
-        else w.cross_norm = load_norm(store, source, names.layer.cross_norm, layer);
+        else if (cross_normalization) w.cross_norm = load_norm(store, source, names.layer.cross_norm, layer);
         w.feed_forward_norm = load_norm(store, source, names.layer.feed_forward_norm, layer);
-        w.self_attention = load_attention(store, source, names.layer.self_attention, storage, layer, autocast, backend, true);
+        w.self_attention = load_attention(store, source, names.layer.self_attention, storage, layer, autocast, backend, true, config.self_attention.query_projection_precision);
         w.self_attention.rope_frequency_factors = rope_factors;
-        w.cross_attention = load_attention(store, source, cross_names, storage, layer, autocast, backend, false);
+        w.cross_attention = load_attention(store, source, cross_names, storage, layer, autocast, backend, false, config.cross_attention.query_projection_precision);
         // Normalize a fixed affine norm into its sole autocast query projection.
         // The operation is load-time and preserves the established BF16 binding.
         if (fold_query) {
@@ -421,11 +444,22 @@ DitModule::DitModule(DitConfig config) : config_(std::move(config)) {
     }
     if (config_.position_kernel && (config_.position_groups <= 0 || config_.hidden_size % config_.position_groups))
         throw std::invalid_argument("DiT positional convolution groups must divide hidden size");
+    for (const auto layer : config_.residual_layers)
+        if (layer <= 0 || layer > config_.layers)
+            throw std::invalid_argument("DiT residual layer must be inside the transformer stack");
+    if (config_.cross_rotary && config_.cross_attention.differential)
+        throw std::invalid_argument("DiT cross-attention RoPE does not support differential attention");
 }
 
 std::vector<DitContextKV> DitModule::build_context(core::ModuleBuildContext & ctx,
     const TensorValue & context, const DitWeights & weights) const {
     const auto embedded = mlp(ctx, context, weights.context_embedding, config_, true, config_.context_activation);
+    TensorValue positions;
+    const bool rotary = config_.cross_rotary && config_.cross_rotary->dimensions > 0;
+    if (rotary)
+        positions = core::wrap_tensor(ggml_cast(ctx.ggml,
+            ggml_arange(ctx.ggml, 0, static_cast<float>(context.shape.dims[1]), 1), GGML_TYPE_I32),
+            TensorShape::from_dims({context.shape.dims[1]}), GGML_TYPE_I32);
     std::vector<DitContextKV> out;
     for (const auto & layer : weights.layers) {
         const auto & w = layer.cross_attention;
@@ -444,7 +478,9 @@ std::vector<DitContextKV> DitModule::build_context(core::ModuleBuildContext & ct
             if (c.qk_norm == DitQKNorm::Heads) key = heads(ctx, key, c.kv_heads, c.head_dim);
             key = RMSNormModule({key.shape.last_dim(), c.norm_eps, w.key_norm.weight.has_value(), false}).build(ctx, key, w.key_norm);
         }
-        key = TransposeModule({{0, 2, 1, 3}, 4}).build(ctx, heads(ctx, key, c.kv_heads, c.head_dim));
+        key = heads(ctx, key, c.kv_heads, c.head_dim);
+        if (rotary) key = RoPEModule(*config_.cross_rotary).build(ctx, key, positions);
+        key = TransposeModule({{0, 2, 1, 3}, 4}).build(ctx, key);
         value = TransposeModule({{0, 2, 1, 3}, 4}).build(ctx, heads(ctx, value, c.kv_heads, c.head_dim));
         if (c.differential) {
             if (c.qk_norm == DitQKNorm::Heads) differential_key = heads(ctx, differential_key, c.kv_heads, c.head_dim);
@@ -469,8 +505,13 @@ TensorValue DitModule::build(core::ModuleBuildContext & ctx, const DitForwardInp
     }
     input = core::ensure_backend_addressable_layout(ctx, input);
     if (weights.preprocess.weight.valid()) input = AddModule().build(ctx, project(ctx, input, weights.preprocess, c, true), input);
-    auto x = weights.input_embedding.empty() ? project(ctx, input, weights.input, c, true)
-        : mlp(ctx, input, weights.input_embedding, c, true);
+    auto x = input;
+    if (c.input_embedding == DitInputEmbedding::None) {
+        core::validate_last_dim(input, c.hidden_size, "DiT hidden input");
+    } else {
+        x = weights.input_embedding.empty() ? project(ctx, input, weights.input, c, true)
+            : mlp(ctx, input, weights.input_embedding, c, true);
+    }
     if (c.additive_frame_conditioning)
         for (const auto & condition : in.frame_conditions)
             x = AddModule().build(ctx, x, mlp(ctx, condition, weights.frame_embedding, c, true));
@@ -500,6 +541,7 @@ TensorValue DitModule::build(core::ModuleBuildContext & ctx, const DitForwardInp
         shared = core::reshape_tensor(ctx, shared, TensorShape::from_dims({shared.shape.dims[0], 6, c.hidden_size}));
     }
     const auto context = in.context.valid() ? mlp(ctx, in.context, weights.context_embedding, c, true, c.context_activation) : TensorValue{};
+    const auto input_residual = x;
     for (size_t i = 0; i < weights.layers.size(); ++i) {
         const auto & w = weights.layers[i];
         TensorValue modulation;
@@ -542,8 +584,10 @@ TensorValue DitModule::build(core::ModuleBuildContext & ctx, const DitForwardInp
         if (modulation.valid()) y = MulModule(true).build(ctx, y, gate(2));
         x = AddModule().build(ctx, x, y);
         if (c.context_dim) {
-            auto query = norm(ctx, x, w.cross_norm, c);
-            y = attention(ctx, query, context, {}, {}, w.cross_attention, c.cross_attention, c,
+            auto query = norm(ctx, x, w.cross_norm, c, c.cross_normalization);
+            auto cross_attention = c.cross_attention;
+            cross_attention.rotary = c.cross_rotary.value_or(RoPEConfig{});
+            y = attention(ctx, query, context, in.positions, {}, w.cross_attention, cross_attention, c,
                 in.context_kv.empty() ? nullptr : &in.context_kv.at(i));
             x = AddModule().build(ctx, x, y);
         }
@@ -590,6 +634,8 @@ TensorValue DitModule::build(core::ModuleBuildContext & ctx, const DitForwardInp
                 ggml_build_forward_expand(graph, updated.tensor);
             }
         }
+        if (std::find(c.residual_layers.begin(), c.residual_layers.end(), static_cast<int64_t>(i + 1)) != c.residual_layers.end())
+            x = AddModule().build(ctx, x, input_residual);
     }
     if (c.memory_tokens) x = SliceModule({1, c.memory_tokens, in.latent.shape.dims[1] + int64_t{c.prepend_condition_token}}).build(ctx, x);
     if (c.prepend_condition_token) x = SliceModule({1, 1, in.latent.shape.dims[1]}).build(ctx, x);

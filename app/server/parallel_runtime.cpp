@@ -4,6 +4,7 @@
 #include "live_speech_input.h"
 #include "model_memory.h"
 #include "multipart.h"
+#include "omp_threads.h"
 #include "request_dispatch.h"
 #include "server_protocol.h"
 #include "server_ui.h"
@@ -87,6 +88,7 @@ ParallelServerState::ParallelServerState(
     std::filesystem::path request_base,
     std::filesystem::path ui_resource_anchor)
     : config_(std::move(config)),
+      cors_policy_(CorsOriginPolicy::parse(config_.cors_origins)),
       request_base_(std::filesystem::absolute(std::move(request_base)).lexically_normal()) {
 #if !defined(AUDIOCPP_HAS_NATIVE_MODEL_MANAGER)
     (void) ui_resource_anchor;
@@ -180,7 +182,17 @@ std::unique_ptr<ServerFrontendListener> ParallelServerState::make_frontend_liste
 }
 
 HttpResponse ParallelServerState::handle_request(const HttpRequest & request, bool use_frontends) {
-    return RequestDispatcher::handle(*this, request, use_frontends);
+    const ScopedOmpNumThreads omp_threads(config_.threads);
+    auto response = RequestDispatcher::handle(*this, request, use_frontends);
+    if (response.stream_body) {
+        const int threads = config_.threads;
+        auto inner = std::move(response.stream_body);
+        response.stream_body = [threads, inner = std::move(inner)](HttpStreamWriter & writer) {
+            const ScopedOmpNumThreads stream_omp_threads(threads);
+            inner(writer);
+        };
+    }
+    return response;
 }
 
 HttpResponse ParallelServerState::handle_health() const {
@@ -273,7 +285,7 @@ void ParallelServerState::refresh_model_option_flags(LoadedModel & model) {
         model.accepts_speaking_rate = model_accepts_request_option(
             model.config.family, "speaking_rate", effective_override, model.config.path);
     }
-    model.request_params_json = model_request_params_json(
+    model.discovery = model_discovery_json(
         model.config.family, effective_override, model.config.path);
 }
 
@@ -352,7 +364,7 @@ HttpResponse ParallelServerState::handle_model_load(const std::string & body_tex
     if (!config_.ui_management) {
         return error_response(403, "dynamic model management is disabled", "forbidden");
     }
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     const auto * slots = body.find("slots");
     if (slots != nullptr) {
         if (!slots->is_number() || !std::isfinite(slots->as_number()) ||
@@ -440,7 +452,7 @@ HttpResponse ParallelServerState::handle_model_load(const std::string & body_tex
             existing->accepts_language = candidate->accepts_language;
             existing->accepts_speed = candidate->accepts_speed;
             existing->accepts_speaking_rate = candidate->accepts_speaking_rate;
-            existing->request_params_json.swap(candidate->request_params_json);
+            std::swap(existing->discovery, candidate->discovery);
         }
         // On a backend/load failure the complete new configuration remains
         // registered but unloaded, ready for retry; no partial pool is published.
@@ -464,7 +476,7 @@ HttpResponse ParallelServerState::handle_model_unload(const std::string & body_t
     if (!config_.ui_management) {
         return error_response(403, "dynamic model management is disabled", "forbidden");
     }
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     const std::string id = engine::io::json::require_string(body, "id");
     LoadedModel * model = nullptr;
     {
@@ -503,7 +515,7 @@ HttpResponse ParallelServerState::handle_package_model_load(const std::string & 
     if (!config_.ui_management) {
         return handle_model_load(body_text);
     }
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     std::string package_id;
     if (auto error = ui_model_load_package_id(body, package_id)) {
         return *error;
@@ -611,7 +623,7 @@ HttpResponse ParallelServerState::handle_models_root_set(const std::string & bod
     if (!config_.ui_management) {
         return error_response(403, "UI model management is disabled", "forbidden");
     }
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     const auto requested_text = engine::io::json::optional_string(body, "path", "");
     auto requested = requested_text.empty()
         ? default_models_root_
@@ -665,7 +677,7 @@ HttpResponse ParallelServerState::handle_directory_browser(const std::string & b
     if (!config_.ui_management) {
         return error_response(403, "UI directory browsing is disabled", "forbidden");
     }
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     const auto requested_path = engine::io::json::optional_string(body, "path", "");
     std::filesystem::path models_root;
     {
@@ -760,6 +772,7 @@ void ParallelServerState::evict_for_model_limit(const LoadedModel & loading) {
 }
 
 void ParallelServerState::ensure_model_loaded_locked(LoadedModel & model) {
+    const ScopedOmpNumThreads omp_threads(config_.threads);
     std::lock_guard<std::mutex> init_lock(model.initialization_mutex);
     last_activity_ms_.store(steady_now_ms(), std::memory_order_relaxed);
     model.last_used_ms.store(steady_now_ms(), std::memory_order_relaxed);
@@ -867,11 +880,12 @@ LiveIngestLimits ParallelServerState::live_ingest_limits(const HttpRequest & req
 }
 
 ParallelServerState::LoadedModel & ParallelServerState::require_model(const Value & body) {
-    const std::string id = engine::io::json::require_string(body, "model");
+    const std::string id = require_request_model_id(body);
     std::lock_guard<std::mutex> state_lock(models_mutex_);
     const auto it = model_index_.find(id);
     if (it == model_index_.end()) {
-        throw std::runtime_error("unknown model id: " + id);
+        // The id names no configured model: the caller's to fix.
+        throw engine::runtime::InvalidRequestError("unknown model id: " + id);
     }
     return *models_.at(it->second);
 }
@@ -1011,7 +1025,7 @@ ParallelServerState::TimedTaskResult ParallelServerState::run_streaming_model_fr
 }
 
 HttpResponse ParallelServerState::handle_speech(const std::string & body_text) {
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     auto & model = require_model(body);
     const auto busy_timeout_ms = parse_busy_timeout_override(body);
     auto request_lease = bind_request(model, busy_timeout_ms);
@@ -1022,7 +1036,19 @@ HttpResponse ParallelServerState::handle_speech(const std::string & body_text) {
     const auto timed_result = model_run_mode(model) == engine::runtime::RunMode::Streaming
         ? run_streaming_model(model, request, {}, busy_timeout_ms, request_lease)
         : run_model(model, request, busy_timeout_ms, request_lease);
-    const auto & audio = select_audio_output(timed_result.result);
+    const auto & original_audio = select_audio_output(timed_result.result);
+    engine::audio::AudioOutputOptions output_options;
+    {
+        std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
+        output_options = model.config.audio_output.value_or(config_.audio_output);
+    }
+    std::optional<engine::runtime::AudioBuffer> processed_audio;
+    if (output_options.enabled()) {
+        processed_audio = original_audio;
+        engine::audio::process_audio_output_in_place(processed_audio->samples,
+            processed_audio->channels, processed_audio->sample_rate, output_options);
+    }
+    const auto & audio = processed_audio ? *processed_audio : original_audio;
     const auto response_format = engine::io::json::optional_string(body, "response_format", "wav");
     if (response_format == "json" || response_format == "b64_json") {
         const auto wav = encode_pcm16_wav(audio);
@@ -1043,6 +1069,12 @@ HttpResponse ParallelServerState::handle_speech_stream(
     const engine::runtime::TaskRequest & request,
     const Value & body,
     RequestLease request_lease) {
+    {
+        std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
+        if (model.config.audio_output.value_or(config_.audio_output).enabled()) {
+            throw engine::runtime::InvalidRequestError("output gain and peak limiting support non-streaming output only");
+        }
+    }
     if (model_run_mode(model) != engine::runtime::RunMode::Streaming) {
         throw std::runtime_error("speech streaming requires a model configured with mode=streaming");
     }
@@ -1153,6 +1185,12 @@ HttpResponse ParallelServerState::handle_speech_live(const HttpRequest & request
         }
         const auto body = engine::io::json::Value::make_object(std::move(fields));
         auto & model = require_model(body);
+        {
+            std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
+            if (model.config.audio_output.value_or(config_.audio_output).enabled()) {
+                throw engine::runtime::InvalidRequestError("output gain and peak limiting support non-streaming output only");
+            }
+        }
 
         model_ptr = &model;
 
@@ -1380,13 +1418,6 @@ HttpResponse ParallelServerState::handle_speech_live(const HttpRequest & request
         });
 }
 
-// The streaming response carries transcript deltas only, so it has nowhere to put
-// the detail arrays. Refusing is better than accepting the request and silently
-// returning none of what the route exists to return.
-constexpr const char * kDetailStreamUnsupported =
-    "streaming is not supported on /v1/audio/transcriptions/details; "
-    "use /v1/audio/transcriptions for a streamed transcript";
-
 HttpResponse ParallelServerState::handle_transcription(const HttpRequest & request, bool detail) {
     std::string content_type;
     if (const auto it = request.headers.find("content-type"); it != request.headers.end()) {
@@ -1410,7 +1441,7 @@ HttpResponse ParallelServerState::handle_transcription(const HttpRequest & reque
 }
 
 HttpResponse ParallelServerState::handle_transcription_json(const std::string & body_text, bool detail) {
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     auto & model = require_model(body);
     const auto busy_timeout_ms = parse_busy_timeout_override(body);
     auto request_lease = bind_request(model, busy_timeout_ms);
@@ -1419,7 +1450,13 @@ HttpResponse ParallelServerState::handle_transcription_json(const std::string & 
         build_openai_transcription_request(body, request_base_, model.accepts_language));
     if (bool_field(body, "stream", false)) {
         if (detail) {
-            return error_response(400, kDetailStreamUnsupported, "invalid_request_error");
+            auto detail_request = request;
+            if (const auto * strategy = body.find("chunking_strategy")) {
+                for (const auto & [key, value] : chunking_strategy_options(*strategy)) {
+                    detail_request.options[key] = value;
+                }
+            }
+            return run_transcription_stream(model, detail_request, busy_timeout_ms, request_lease, /*detail=*/true);
         }
         return run_transcription_stream(model, request, busy_timeout_ms, request_lease);
     }
@@ -1446,6 +1483,8 @@ HttpResponse ParallelServerState::handle_transcription_multipart(
     std::string prompt;
     std::optional<int> busy_timeout_ms;
     bool stream = false;
+    std::optional<std::string> detail_options;
+    std::optional<std::string> chunking_strategy;
     for (const auto & part : parts) {
         if (part.name == "file") {
             file_part = &part;
@@ -1467,6 +1506,12 @@ HttpResponse ParallelServerState::handle_transcription_multipart(
             if (*busy_timeout_ms < 0) {
                 throw std::runtime_error("busy_timeout_ms must be >= 0 (0 means no client-side bound)");
             }
+        } else if (detail && part.name == "options") {
+            // Model request options as a JSON object, as on /v1/batches/transcriptions.
+            detail_options = part.data;
+        } else if (detail && part.name == "chunking_strategy") {
+            // Read on details streams only; a non-streaming /details request ignores it, as it always has.
+            chunking_strategy = part.data;
         } else if (part.name == "stream") {
             if (part.data == "true" || part.data == "True" || part.data == "1") {
                 stream = true;
@@ -1506,6 +1551,10 @@ HttpResponse ParallelServerState::handle_transcription_multipart(
     if (!prompt.empty()) {
         fields.emplace("text", engine::io::json::Value::make_string(prompt));
     }
+    if (detail && detail_options.has_value()) {
+        // Part of the request like a JSON body's options, so configured defaults and random seed (-1) resolution apply.
+        fields.emplace("options", detail_options_object(*detail_options));
+    }
     const auto body = engine::io::json::Value::make_object(std::move(fields));
 
     auto & model = require_model(body);
@@ -1514,10 +1563,16 @@ HttpResponse ParallelServerState::handle_transcription_multipart(
         model.config.default_request_options,
         build_openai_transcription_request(
             body, request_base_, model.accepts_language, &file_part->data));
-    if (stream) {
-        if (detail) {
-            return error_response(400, kDetailStreamUnsupported, "invalid_request_error");
+    if (stream && detail) {
+        auto detail_request = request;
+        if (chunking_strategy.has_value()) {
+            for (const auto & [key, value] : chunking_strategy_options(*chunking_strategy)) {
+                detail_request.options[key] = value;
+            }
         }
+        return run_transcription_stream(model, detail_request, busy_timeout_ms, request_lease, /*detail=*/true);
+    }
+    if (stream) {
         return run_transcription_stream(model, request, busy_timeout_ms, request_lease);
     }
     return run_transcription(model, request, busy_timeout_ms, detail, request_lease);
@@ -1560,7 +1615,7 @@ HttpResponse ParallelServerState::handle_batch_transcriptions_multipart(
         } else if (part.name == "prompt" || part.name == "text") {
             prompt = part.data;
         } else if (part.name == "options") {
-            const auto option_fields = engine::io::json::parse(part.data);
+            const auto option_fields = parse_request_body(part.data);
             options = options_from_object(&option_fields);
         } else if (part.name == "busy_timeout_ms") {
             try {
@@ -1758,7 +1813,8 @@ HttpResponse ParallelServerState::run_transcription_stream(
     LoadedModel & model,
     const engine::runtime::TaskRequest & request,
     std::optional<int> busy_timeout_ms,
-    RequestLease request_lease) {
+    RequestLease request_lease,
+    bool detail) {
     if (model_run_mode(model) != engine::runtime::RunMode::Streaming) {
         throw std::runtime_error("transcription stream=true requires a model configured with mode=streaming");
     }
@@ -1768,7 +1824,8 @@ HttpResponse ParallelServerState::run_transcription_stream(
         std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
         diarization = model.task.task == engine::runtime::VoiceTaskKind::Diarization;
     }
-    return sse_response([this, model_ptr, request, busy_timeout_ms, diarization, request_lease](HttpStreamWriter & writer) {
+    return sse_response([this, model_ptr, request, busy_timeout_ms, diarization, detail, request_lease](HttpStreamWriter & writer) {
+        DetailStreamEvents details(request.audio_input->sample_rate);
         const auto timed_result = run_streaming_model(
             *model_ptr,
             request,
@@ -1784,14 +1841,18 @@ HttpResponse ParallelServerState::run_transcription_stream(
                     write_sse(writer, "{\"type\":\"transcript.text.partial\",\"text\":" +
                         json_quote(event.partial_text_snapshot->text) + "}");
                 }
-                if (!event.partial_text.has_value() || event.partial_text->text.empty()) {
-                    return;
+                if (event.partial_text.has_value() && !event.partial_text->text.empty()) {
+                    write_sse(
+                        writer,
+                        "{\"type\":\"transcript.text.delta\",\"delta\":" +
+                            json_quote(event.partial_text->text) +
+                            "}");
                 }
-                write_sse(
-                    writer,
-                    "{\"type\":\"transcript.text.delta\",\"delta\":" +
-                        json_quote(event.partial_text->text) +
-                        "}");
+                if (detail) {
+                    for (const auto & line : details.events(event)) {
+                        write_sse(writer, line);
+                    }
+                }
             },
             busy_timeout_ms, request_lease);
         if (diarization) {
@@ -1802,6 +1863,14 @@ HttpResponse ParallelServerState::run_transcription_stream(
         }
         if (!timed_result.result.text_output.has_value()) {
             throw std::runtime_error("streaming transcription result did not contain transcript text");
+        }
+        if (detail) {
+            for (const auto & line : details.final_events(
+                     timed_result.result, ttft_timing_json(require_ttft_ms(timed_result.ttft_ms)))) {
+                write_sse(writer, line);
+            }
+            write_sse_done(writer);
+            return;
         }
         write_sse(
             writer,
@@ -1951,7 +2020,7 @@ HttpResponse ParallelServerState::run_alignment(
 // separate requests would pin the model while idling between a client's appends —
 // and wedge it outright if that client vanished. One request bounds the lock by the
 // lifetime of the connection.
-HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & request) {
+HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & request, bool detail) {
     if (request.body_stream == nullptr) {
         return error_response(
             400,
@@ -2058,6 +2127,19 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
         if (!language.empty() || !prompt.empty()) {
             task_request.text_input = engine::runtime::Transcript{prompt, language};
         }
+        if (detail) {
+            // /live/details: model request options and OpenAI's chunking_strategy, both URL-encoded JSON;
+            // before the configured defaults, which also resolve a random seed (-1).
+            if (const std::string raw = decoded_query_param(request.query, "options"); !raw.empty()) {
+                const auto option_fields = detail_options_object(raw);
+                for (const auto & [key, value] : options_from_object(&option_fields)) {
+                    task_request.options[key] = value;
+                }
+            }
+            for (const auto & [key, value] : chunking_strategy_options(decoded_query_param(request.query, "chunking_strategy"))) {
+                task_request.options[key] = value;
+            }
+        }
         task_request = apply_default_request_options(
             model.config.default_request_options, std::move(task_request));
     } catch (const ServerBusyError &) {
@@ -2073,8 +2155,9 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
 
     std::istream * pcm_input = request.body_stream;
     return sse_response(
-        [this, model_ptr, task_request, pcm_input, sample_rate, channels, sample_format, busy_timeout_ms, diarization, request_lease](
+        [this, model_ptr, task_request, pcm_input, sample_rate, channels, sample_format, busy_timeout_ms, diarization, request_lease, detail](
             HttpStreamWriter & writer) {
+            DetailStreamEvents details(sample_rate);
             const minitts::app::AudioStreamFormat format{sample_rate, channels};
             const auto audio = minitts::app::make_pcm_chunk_stream(*pcm_input, format, sample_format);
             const auto timed_result = run_streaming_model_from(
@@ -2092,14 +2175,18 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
                         write_sse(writer, "{\"type\":\"transcript.text.partial\",\"text\":" +
                             json_quote(event.partial_text_snapshot->text) + "}");
                     }
-                    if (!event.partial_text.has_value() || event.partial_text->text.empty()) {
-                        return;
+                    if (event.partial_text.has_value() && !event.partial_text->text.empty()) {
+                        write_sse(
+                            writer,
+                            "{\"type\":\"transcript.text.delta\",\"delta\":" +
+                                json_quote(event.partial_text->text) +
+                                "}");
                     }
-                    write_sse(
-                        writer,
-                        "{\"type\":\"transcript.text.delta\",\"delta\":" +
-                            json_quote(event.partial_text->text) +
-                            "}");
+                    if (detail) {
+                        for (const auto & line : details.events(event)) {
+                            write_sse(writer, line);
+                        }
+                    }
                 },
                 busy_timeout_ms, request_lease);
             if (diarization) {
@@ -2110,6 +2197,14 @@ HttpResponse ParallelServerState::handle_transcription_live(const HttpRequest & 
             }
             if (!timed_result.result.text_output.has_value()) {
                 throw std::runtime_error("live transcription result did not contain transcript text");
+            }
+            if (detail) {
+                for (const auto & line : details.final_events(
+                         timed_result.result, ttft_timing_json(require_ttft_ms(timed_result.ttft_ms)))) {
+                    write_sse(writer, line);
+                }
+                write_sse_done(writer);
+                return;
             }
             write_sse(
                 writer,
@@ -2146,7 +2241,7 @@ engine::runtime::TaskRequest parallel_drop_unsupported_language_option(
 }
 
 HttpResponse ParallelServerState::handle_generic_run(const std::string & body_text) {
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     auto & model = require_model(body);
     const auto busy_timeout_ms = parse_busy_timeout_override(body);
     auto request_lease = bind_request(model, busy_timeout_ms);
@@ -2189,7 +2284,7 @@ HttpResponse ParallelServerState::handle_generic_run(const std::string & body_te
 }
 
 HttpResponse ParallelServerState::handle_generic_batch(const std::string & body_text) {
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     auto & model = require_model(body);
     const auto busy_timeout_ms = parse_busy_timeout_override(body);
     auto request_lease = bind_request(model, busy_timeout_ms);
@@ -2298,7 +2393,7 @@ HttpResponse ParallelServerState::handle_generic_batch(const std::string & body_
 }
 
 HttpResponse ParallelServerState::handle_generic_stream(const std::string & body_text) {
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     auto & model = require_model(body);
     const bool sse = task_stream_sse_requested(body);
     const bool include_artifacts = bool_field(body, "include_artifacts", false);
@@ -2396,7 +2491,7 @@ HttpResponse ParallelServerState::handle_voices(const HttpRequest & request) con
             (void) preset;
             voices.push_back(name);
         }
-        const auto embeddings_dir = model.config.path / "embeddings";
+        const auto embeddings_dir = resolve_model_embeddings_dir(model.config.path);
         std::error_code ec;
         if (std::filesystem::is_directory(embeddings_dir, ec)) {
             for (const auto & entry : std::filesystem::directory_iterator(embeddings_dir, ec)) {
@@ -2431,7 +2526,8 @@ HttpResponse ParallelServerState::handle_voices(const HttpRequest & request) con
     return json_response(out.str());
 }
 
-std::string ParallelServerState::models_json(bool include_session_options, bool include_params) const {
+std::string ParallelServerState::models_json(bool include_session_options, bool include_params,
+    bool include_session_params, bool include_spec) const {
     std::vector<LoadedModel *> registered;
     {
         std::lock_guard<std::mutex> state_lock(models_mutex_);
@@ -2465,7 +2561,13 @@ std::string ParallelServerState::models_json(bool include_session_options, bool 
             out << ",\"session_options\":" << options_json(model.config.session_options);
         }
         if (include_params) {
-            out << ",\"params\":" << model.request_params_json;
+            out << ",\"params\":" << model.discovery.request;
+        }
+        if (include_session_params) {
+            out << ",\"session_params\":" << model.discovery.session;
+        }
+        if (include_spec && !model.discovery.spec.empty()) {
+            out << ",\"spec\":" << model.discovery.spec;
         }
         out << "}";
     }
@@ -2474,13 +2576,11 @@ std::string ParallelServerState::models_json(bool include_session_options, bool 
 }
 
 std::string ParallelServerState::get_allowed_origin(const HttpRequest & request) const {
-    // TODO: Handle lists of specific origins.
-    if (config_.cors_origins == "*") {
-        if (const auto it = request.headers.find("origin"); it != request.headers.end()) {
-            return it->second;
-        }
-    }
-    return "";
+    return cors_policy_.match(request);
+}
+
+bool ParallelServerState::cors_enabled() const noexcept {
+    return cors_policy_.enabled();
 }
 
 void ParallelServerState::LoadedModel::unload() {
@@ -2638,7 +2738,7 @@ void ParallelServerState::unload_registered_models(
 }
 
 HttpResponse ParallelServerState::handle_unload_models(const std::string & body_text) {
-    const auto body = engine::io::json::parse(body_text);
+    const auto body = parse_request_body(body_text);
     const auto * ids = body.find("model_ids");
     if (ids == nullptr || !ids->is_array()) {
         return error_response(400, "request requires a 'model_ids' string array", "invalid_request_error");

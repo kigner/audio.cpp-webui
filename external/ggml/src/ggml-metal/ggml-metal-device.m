@@ -1134,7 +1134,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_CONV_TRANSPOSE_1D:
             return true;
         case GGML_OP_COL2IM_1D:
-            return ggml_is_contiguous(op->src[0]) &&
+            return (ggml_get_op_params_i32(op, 3) == GGML_COL2IM_1D_LAYOUT_CHANNELS_FIRST ||
+                    ggml_get_op_params_i32(op, 3) == GGML_COL2IM_1D_LAYOUT_CHANNELS_LAST) &&
+                   ggml_is_contiguous(op->src[0]) &&
                    op->type == op->src[0]->type &&
                    (op->src[0]->type == GGML_TYPE_F32 ||
                     op->src[0]->type == GGML_TYPE_F16 ||
@@ -1145,6 +1147,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[1]->type == GGML_TYPE_F32 &&
                 op->type == GGML_TYPE_F32;
         case GGML_OP_CONV_3D:
+            if (op->op_params[12] == 3) {
+                return has_simdgroup_mm && op->src[0]->type == GGML_TYPE_F16 &&
+                    op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+            }
             return op->op_params[12] == 0 && ggml_is_contiguous(op->src[0]) &&
                    ggml_is_contiguous(op->src[1]) &&
                    (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
@@ -1286,11 +1293,30 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 &&
                        op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
             }
+            if (ggml_get_op_params_i32(op, 1) == GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR) {
+                return has_simdgroup_reduction &&
+                       op->src[0]->type == GGML_TYPE_Q8_0 &&
+                       op->src[1]->type == GGML_TYPE_F32 &&
+                       op->type         == GGML_TYPE_F32 &&
+                       op->src[0]->ne[0] == op->src[1]->ne[0] &&
+                       op->src[0]->ne[0] % 32 == 0 &&
+                       op->src[0]->ne[1] % GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR_ROWS == 0 &&
+                       op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+                       op->src[1]->ne[1] == GGML_MUL_MAT_LOWERING_METAL_Q8_0_PAIR_ROWS &&
+                       op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                       op->ne[2] == 1 && op->ne[3] == 1 &&
+                       !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
+                       ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op);
+            }
             return has_simdgroup_reduction && op->src[0]->type != GGML_TYPE_NVFP4;
         case GGML_OP_SNAKE_1D:
-            // fused snake activation: elementwise F32, nothing exotic required
+            // fused snake activation: elementwise F32, channel alpha on i0 or i1
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                   op->type == GGML_TYPE_F32;
+                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                   op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                   ((op->src[1]->ne[0] == op->src[0]->ne[0] && op->src[1]->ne[1] == 1) ||
+                    (op->src[1]->ne[0] == 1 && op->src[1]->ne[1] == op->src[0]->ne[1]));
         case GGML_OP_MUL_MAT_ACC:
             // accumulate-in-place matmul: mirrors the has_simdgroup_mm branch of mul_mat
             // (the encode always takes the mm kernel), contiguous F32 x F32 -> F32

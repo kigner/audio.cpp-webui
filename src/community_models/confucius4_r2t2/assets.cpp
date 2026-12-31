@@ -1,4 +1,5 @@
 #include "engine/community_models/confucius4_r2t2/assets.h"
+#include "engine/models/qwen3_asr/languages.h"
 
 #include "engine/framework/model_spec/package.h"
 #include "engine/framework/io/filesystem.h"
@@ -84,26 +85,6 @@ int64_t require_added_token_id(const assets::ResourceBundle & resources, std::st
     throw std::runtime_error("R2T2 ASR tokenizer.json is missing token: " + std::string(content));
 }
 
-void add_supported_languages(R2T2ASRConfig & config, const json::Value & root) {
-    static constexpr const char * kLanguages[] = {
-        "Chinese", "English", "Cantonese", "Arabic", "German", "French", "Spanish", "Portuguese",
-        "Indonesian", "Italian", "Korean", "Russian", "Thai", "Vietnamese", "Japanese", "Turkish",
-        "Hindi", "Malay", "Dutch", "Swedish", "Danish", "Finnish", "Polish", "Czech", "Filipino",
-        "Persian", "Greek", "Romanian", "Hungarian", "Macedonian",
-    };
-    config.supported_languages = {"Auto"};
-    const auto * languages = root.find("support_languages");
-    if (languages != nullptr && languages->is_array()) {
-        for (const auto & language : languages->as_array()) {
-            config.supported_languages.push_back(language.as_string());
-        }
-        return;
-    }
-    for (const char * language : kLanguages) {
-        config.supported_languages.emplace_back(language);
-    }
-}
-
 R2T2ASRConfig parse_config(const assets::ResourceBundle & resources) {
     const auto root = resources.parse_json("config");
     const auto * legacy_thinker = root.find("thinker_config");
@@ -151,7 +132,7 @@ R2T2ASRConfig parse_config(const assets::ResourceBundle & resources) {
         throw std::runtime_error("R2T2 ASR frontend feature size does not match audio encoder config");
     }
 
-    add_supported_languages(config, root);
+    config.supported_languages = engine::models::qwen3_asr::supported_languages(root);
     return config;
 }
 
@@ -219,8 +200,8 @@ std::shared_ptr<const assets::TensorSource> open_model_weights(
 /// Restrict R2T2 checkpoints to the storage types validated for this graph so
 /// unsupported quantizations fail at load time instead of during inference.
 void validate_checkpoint_weight_types(const assets::TensorSource & source) {
-    static constexpr std::array<std::string_view, 7> kSupported = {
-        "f32", "f16", "bf16", "q8_0", "q2_k", "q4_k", "q6_k"};
+    static constexpr std::array<std::string_view, 10> kSupported = {
+        "f32", "f16", "bf16", "q8_0", "q5_1", "q2_k", "q3_k", "q4_k", "q6_k", "iq4_xs"};
     for (const auto & meta : source.tensors()) {
         if (meta.name.size() < 7 || meta.name.compare(meta.name.size() - 7, 7, ".weight") != 0) {
             continue;
@@ -233,8 +214,8 @@ void validate_checkpoint_weight_types(const assets::TensorSource & source) {
             continue;
         }
         throw std::runtime_error(
-            "R2T2 ASR supports f32/f16/bf16/q8_0/q2_k/q4_k/q6_k weights, but tensor '" + meta.name + "' is " +
-            meta.dtype + ". Reconvert the checkpoint with a supported type.");
+            "R2T2 ASR supports f32/f16/bf16/q8_0/q5_1/q2_k/q3_k/q4_k/q6_k/iq4_xs weights, but tensor '" +
+            meta.name + "' is " + meta.dtype + ". Reconvert the checkpoint with a supported type.");
     }
 }
 

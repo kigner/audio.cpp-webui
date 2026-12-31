@@ -1,0 +1,39 @@
+#pragma once
+
+#include "engine/framework/text/TN/rules.h"
+
+namespace engine::text::normalization {
+
+// Explicit cleanup of assigned Unicode extended-pictographic and regional-indicator
+// grapheme sequences, including attached modifiers/ZWJ tails. Text-style
+// pictographs are included; this does not infer spoken meaning or validate RGI.
+// Replacement defaults to a word boundary rather than joining adjacent words.
+Rule pictograph_rule(std::string name, int priority, std::string replacement = " ");
+struct LabelDelimiter { std::string opening; std::string closing; std::string ending; };
+Rule label_sequence_rule(std::string name, int priority, std::vector<LabelDelimiter> delimiters,
+    std::vector<std::string> preceding_endings);
+
+// Spelling an all-uppercase token is a pronunciation heuristic. The alphabet
+// is caller-supplied Unicode letter data, not an implicit English mapping.
+Rule uppercase_spelling_rule(std::string name, int priority, Lexicon alphabet, size_t minimum = 2);
+
+enum class CapitalGroups { KeepAcronyms, SplitWithinWords };
+// A heuristic for capital-started identifiers. Entire all-capital words remain
+// unchanged; embedded capital groups can be retained or separated into letters.
+Rule capital_words_rule(std::string name, int priority, CapitalGroups groups = CapitalGroups::KeepAcronyms);
+
+struct PreservedPunctuationRun {
+    char32_t mark;
+    size_t minimum;
+    std::string replacement;
+};
+struct PunctuationRuns {
+    // Least to most dominant. Only these characters form a punctuation run.
+    std::u32string precedence = U",.!?";
+    std::vector<PreservedPunctuationRun> preserved;
+};
+// Removes spaces immediately before punctuation and resolves each run while
+// retaining declared sub-runs, such as an ellipsis. No sentinel substitution.
+Rule punctuation_rule(std::string name, int priority, PunctuationRuns options = {});
+
+}  // namespace engine::text::normalization

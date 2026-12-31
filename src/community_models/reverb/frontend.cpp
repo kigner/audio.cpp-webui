@@ -1,3 +1,5 @@
+#include "engine/framework/text/preparation.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/community_models/reverb/frontend.h"
 
 #include <utf8proc.h>
@@ -9,38 +11,6 @@
 
 namespace engine::community_models::reverb {
 namespace {
-
-std::vector<int32_t> codepoints(std::string_view text) {
-    std::vector<int32_t> out;
-    const auto * data = reinterpret_cast<const utf8proc_uint8_t *>(text.data());
-    utf8proc_ssize_t offset = 0;
-    const auto size = static_cast<utf8proc_ssize_t>(text.size());
-    while (offset < size) {
-        utf8proc_int32_t cp = 0;
-        const auto read = utf8proc_iterate(data + offset, size - offset, &cp);
-        if (read <= 0) {
-            throw std::runtime_error("Reverb text is not valid UTF-8");
-        }
-        out.push_back(cp);
-        offset += read;
-    }
-    return out;
-}
-
-void append_utf8(std::string & out, int32_t cp) {
-    utf8proc_uint8_t buffer[4];
-    const auto n = utf8proc_encode_char(cp, buffer);
-    out.append(reinterpret_cast<const char *>(buffer), static_cast<size_t>(n));
-}
-
-// Python's str.isspace() for str.split().
-bool is_space(int32_t cp) {
-    if (cp == ' ' || (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x1F) || cp == 0x85) {
-        return true;
-    }
-    const auto category = utf8proc_category(cp);
-    return category == UTF8PROC_CATEGORY_ZS || category == UTF8PROC_CATEGORY_ZL || category == UTF8PROC_CATEGORY_ZP;
-}
 
 double char_weight(int32_t cp) {
     switch (utf8proc_category(cp)) {
@@ -75,7 +45,7 @@ double char_weight(int32_t cp) {
 
 double text_weight(std::string_view text) {
     double total = 0.0;
-    for (const int32_t cp : codepoints(text)) {
+    for (const int32_t cp : text::utf8_to_utf32(text)) {
         total += char_weight(cp);
     }
     return total;
@@ -129,23 +99,13 @@ bool is_supported_language(std::string_view language) {
 }
 
 std::string prepare_text(std::string_view text) {
-    std::string out;
-    bool pending_space = false;
-    for (const int32_t cp : codepoints(text)) {
-        if (cp == '(' || cp == ')' || cp == '[' || cp == ']' || cp == '{' || cp == '}') {
-            continue;
-        }
-        if (is_space(cp)) {
-            pending_space = !out.empty();
-            continue;
-        }
-        if (pending_space) {
-            out.push_back(' ');
-            pending_space = false;
-        }
-        append_utf8(out, cp);
-    }
-    return out;
+    namespace prep = engine::text::normalization;
+    std::string unbracketed(text);
+    unbracketed.erase(std::remove_if(unbracketed.begin(), unbracketed.end(), [](char ch) {
+        return ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}';
+    }), unbracketed.end());
+    return prep::prepare_text(unbracketed, {prep::UnicodeForm::Preserve, prep::Whitespace::Collapse,
+                                           prep::LetterCase::Preserve, prep::Quotes::Ascii});
 }
 
 int64_t round_half_even(double value) {
@@ -175,21 +135,21 @@ std::vector<std::string> split_text(
     }
     // re.split(r"(?<=[.!?])\s+", text): cut after a sentence end at each run of whitespace.
     std::vector<std::string> sentences;
-    std::string current;
-    const auto cps = codepoints(text);
+    const auto decoded = text::utf8_to_utf32(text);
+    const std::u32string_view cps(decoded);
+    size_t start = 0;
     for (size_t i = 0; i < cps.size();) {
-        if (is_space(cps[i]) && i > 0 && (cps[i - 1] == '.' || cps[i - 1] == '!' || cps[i - 1] == '?')) {
-            sentences.push_back(current);
-            current.clear();
-            while (i < cps.size() && is_space(cps[i])) {
+        if (text::is_extended_whitespace(cps[i]) && i > 0 && (cps[i - 1] == '.' || cps[i - 1] == '!' || cps[i - 1] == '?')) {
+            sentences.push_back(text::utf32_to_utf8(cps.substr(start, i - start)));
+            while (i < cps.size() && text::is_extended_whitespace(cps[i])) {
                 ++i;
             }
+            start = i;
             continue;
         }
-        append_utf8(current, cps[i]);
         ++i;
     }
-    sentences.push_back(current);
+    sentences.push_back(text::utf32_to_utf8(cps.substr(start)));
     std::vector<std::string> pieces;
     for (const auto & sentence : sentences) {
         if (!pieces.empty()) {

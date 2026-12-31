@@ -4,10 +4,11 @@
 #include "engine/framework/codecs/ming_audio_vae_runtime.h"
 #include "engine/models/ming3_tts/generator.h"
 #include "engine/framework/audio/conversion.h"
+#include "engine/framework/audio/waveform_ops.h"
 #include "engine/framework/audio/reference_audio_frontend.h"
 #include "engine/framework/io/text.h"
 #include "engine/framework/io/safetensors.h"
-#include "engine/framework/modules/speaker_encoders/campplus_encoder.h"
+#include "engine/framework/modules/speaker_encoders/campplus_encoder_runtime.h"
 #include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/session_base.h"
@@ -16,10 +17,9 @@
 #include "engine/framework/runtime/streaming_tts_session.h"
 #include "engine/framework/sampling/torch_random.h"
 #include "engine/framework/text/chunking.h"
-#include "engine/framework/text/utf8.h"
+#include "engine/framework/text/codepoints.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,28 +33,17 @@ namespace {
 // Latin word. A 300-codepoint chunk of such text holds several of those fragments, its prompt leaves too few of the 512
 // positions for its speech, and the end of the chunk is dropped without an error.
 int64_t default_text_chunk_size(std::string_view text) {
-    text::utf8_codepoint_count(text, "Ming TTS text");
-    size_t cjk = 0;
-    size_t other = 0;
-    for (size_t pos = 0; pos < text.size();) {
-        const auto ch = static_cast<unsigned char>(text[pos]);
-        if (ch < 0x80U) {
-            other += std::isalnum(ch) != 0;
-            ++pos;
-        } else if ((ch & 0xE0U) == 0xC0U) {
-            ++other;
-            pos += 2;
-        } else if ((ch & 0xF0U) == 0xE0U) {
-            const uint32_t cp = ((ch & 0x0FU) << 12) | ((static_cast<unsigned char>(text[pos + 1]) & 0x3FU) << 6) |
-                (static_cast<unsigned char>(text[pos + 2]) & 0x3FU);
-            cjk += (cp >= 0x3040U && cp <= 0x30FFU) || (cp >= 0x3400U && cp <= 0x4DBFU) ||
-                (cp >= 0x4E00U && cp <= 0x9FFFU) || (cp >= 0xAC00U && cp <= 0xD7A3U);
-            pos += 3;
-        } else {
-            pos += 4;
-        }
+    // These ranges preserve Ming's chunk-budget heuristic, not Unicode script properties.
+    static const std::vector<std::vector<text::CodepointRange>> groups{
+        {text::kana, text::cjk_extension_a_block, text::cjk_unified_ideographs_block, text::hangul_syllables},
+        {text::ascii_digits, text::ascii_upper, text::ascii_lower, {0x80, 0x7FF}},
+    };
+    try {
+        const auto counts = text::count_codepoints(text, groups);
+        return counts[0] > counts[1] ? 50 : 300;
+    } catch (const std::invalid_argument & error) {
+        throw runtime::InvalidRequestError(std::string("Ming TTS text is not valid UTF-8: ") + error.what());
     }
-    return cjk > other ? 50 : 300;
 }
 
 struct MingReference {
@@ -76,6 +65,8 @@ public:
               execution_context()) {
         runtime::validate_spec_backed_session_options(options, *contract_, "ming3_tts", "Ming TTS");
         sample_rate_ = assets_->config.codec.sample_rate;
+        validate_audio_output_ = runtime::parse_bool_option(runtime::find_option(options.options,
+            {"ming3_tts.validate_audio_output"}).value_or("false"), "ming3_tts.validate_audio_output");
         reference_cache_ = runtime::parse_bool_option(runtime::find_option(options.options,
             {"ming3_tts.reference_cache"}).value_or("true"), "ming3_tts.reference_cache");
     }
@@ -232,6 +223,7 @@ private:
                     return decoder_.decode_streaming_window(window, stream_config);
                 }, [&](const runtime::StreamEvent & event) {
                     const auto & samples = event.audio_output->samples;
+                    if (validate_audio_output_) audio::validate_finite_samples(samples, "Ming3-TTS streaming decoder");
                     emitted_audio.insert(emitted_audio.end(), samples.begin(), samples.end());
                     while (checked_frames < emitted_audio.size() / trim_frame) {
                         double score = 0;
@@ -260,6 +252,7 @@ private:
                     streaming_audio_.push(patch);
                 }) : std::function<void(const std::vector<float> &)>{});
             auto audio = streaming ? streaming_audio_.finish().samples : decoder_.decode(latent);
+            if (!streaming && validate_audio_output_) audio::validate_finite_samples(audio, "Ming3-TTS decoder");
             const size_t frame = static_cast<size_t>(sample_rate_ / 10);
             const size_t frames = audio.size() / frame;
             size_t last = frames;
@@ -312,11 +305,11 @@ private:
             assets_->config.codec, execution_context());
         if (!speaker_) {
             modules::CampplusEncoderConfig config;
-            config.weight_layout = modules::CampplusEncoderWeightLayout::Fused;
-            config.normalize_partial_segment_by_full_length = true;
-            speaker_ = std::make_unique<modules::CampplusEncoderComponent>(
-                modules::CampplusEncoderComponent::load_from_tensor_source(
-                    assets_->speaker_weights, options().backend, config));
+            config.segment_mean = engine::modules::CampplusSegmentMean::IncludePadding;
+            speaker_ = std::make_unique<modules::CampplusEncoderRuntime>(
+                *assets_->speaker_weights, execution_context(), config,
+                modules::CampplusEncoderOptions{assets::TensorStorageType::Native, "speaker_encoder",
+                                               modules::CampplusEncoderWeightLayout::Fused});
         }
         const auto features = audio::ReferenceAudioFrontend::campplus_fbank_16k(
             audio::convert_interleaved_audio_to_mono_torchaudio_sinc_hann_resampled(
@@ -347,8 +340,9 @@ private:
     modules::MingAudioDecoder decoder_;
     runtime::StreamingAudioController<float> streaming_audio_;
     std::unique_ptr<modules::MingAudioEncoder> encoder_;
-    std::unique_ptr<modules::CampplusEncoderComponent> speaker_;
+    std::unique_ptr<modules::CampplusEncoderRuntime> speaker_;
     int sample_rate_ = 0;
+    bool validate_audio_output_ = false;
     bool reference_cache_ = true;
 };
 

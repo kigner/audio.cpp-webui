@@ -6,7 +6,7 @@
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
-#include "engine/framework/text/utf8.h"
+#include "engine/framework/text/codepoints.h"
 #include "engine/models/miocodec/assets.h"
 #include "engine/models/miocodec/audio_pipeline.h"
 #include "engine/models/miocodec/components.h"
@@ -14,6 +14,7 @@
 #include "engine/models/miotts/causal_lm.h"
 #include "engine/models/miotts/tokenizer.h"
 #include "engine/models/qwen3_asr/loader.h"
+#include "engine/framework/io/text.h"
 
 #include <algorithm>
 #include <chrono>
@@ -58,27 +59,12 @@ constexpr int64_t kCjkTextChunkCodepoints = 120;
 // Each chunk gets max_tokens (700 tokens, 28 s). Japanese is spoken at about 5-6 characters a second, so a 180-codepoint
 // chunk of it needs more than that and its end was cut; 120 codepoints leave room. Callers have validated the UTF-8.
 int64_t default_text_chunk_size(std::string_view text) {
-    size_t cjk = 0;
-    size_t other = 0;
-    for (size_t pos = 0; pos < text.size();) {
-        const auto ch = static_cast<unsigned char>(text[pos]);
-        if (ch < 0x80U) {
-            other += std::isalnum(ch) != 0;
-            ++pos;
-        } else if ((ch & 0xE0U) == 0xC0U) {
-            ++other;
-            pos += 2;
-        } else if ((ch & 0xF0U) == 0xE0U) {
-            const uint32_t cp = ((ch & 0x0FU) << 12) | ((static_cast<unsigned char>(text[pos + 1]) & 0x3FU) << 6) |
-                (static_cast<unsigned char>(text[pos + 2]) & 0x3FU);
-            cjk += (cp >= 0x3040U && cp <= 0x30FFU) || (cp >= 0x3400U && cp <= 0x4DBFU) ||
-                (cp >= 0x4E00U && cp <= 0x9FFFU) || (cp >= 0xAC00U && cp <= 0xD7A3U);
-            pos += 3;
-        } else {
-            pos += 4;
-        }
-    }
-    return cjk > other ? kCjkTextChunkCodepoints : kReferenceTextChunkCodepoints;
+    static const std::vector<std::vector<text::CodepointRange>> groups{
+        {text::kana, text::cjk_extension_a_block, text::cjk_unified_ideographs_block, text::hangul_syllables},
+        {text::ascii_digits, text::ascii_upper, text::ascii_lower, {0x80, 0x7FF}},
+    };
+    const auto counts = text::count_codepoints(text, groups);
+    return counts[0] > counts[1] ? kCjkTextChunkCodepoints : kReferenceTextChunkCodepoints;
 }
 
 std::shared_ptr<const MioTTSAssets> require_assets(std::shared_ptr<const MioTTSAssets> assets) {
@@ -196,22 +182,22 @@ MioTTSGenerationOptions generation_options_from_request(
         out.do_sample = runtime::parse_bool_option(*value, "do_sample");
     }
     if (out.max_tokens <= 0) {
-        throw std::runtime_error("MioTTS max_tokens must be positive");
+        throw runtime::InvalidRequestError("MioTTS max_tokens must be positive");
     }
     if (out.temperature < 0.0F || out.temperature > 2.0F) {
-        throw std::runtime_error("MioTTS temperature must be in [0, 2]");
+        throw runtime::InvalidRequestError("MioTTS temperature must be in [0, 2]");
     }
     if (out.top_p < 0.0F || out.top_p > 1.0F) {
-        throw std::runtime_error("MioTTS top_p must be in [0, 1]");
+        throw runtime::InvalidRequestError("MioTTS top_p must be in [0, 1]");
     }
     if (out.repetition_penalty < 1.0F || out.repetition_penalty > 1.5F) {
-        throw std::runtime_error("MioTTS repetition_penalty must be in [1, 1.5]");
+        throw runtime::InvalidRequestError("MioTTS repetition_penalty must be in [1, 1.5]");
     }
     if (out.presence_penalty < 0.0F || out.presence_penalty > 1.0F) {
-        throw std::runtime_error("MioTTS presence_penalty must be in [0, 1]");
+        throw runtime::InvalidRequestError("MioTTS presence_penalty must be in [0, 1]");
     }
     if (out.frequency_penalty < 0.0F || out.frequency_penalty > 1.0F) {
-        throw std::runtime_error("MioTTS frequency_penalty must be in [0, 1]");
+        throw runtime::InvalidRequestError("MioTTS frequency_penalty must be in [0, 1]");
     }
     return out;
 }
@@ -289,84 +275,18 @@ struct MioTTSBestOfNCandidate {
     double score = std::numeric_limits<double>::infinity();
 };
 
-bool is_ascii_alpha(unsigned char ch) {
-    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
-}
-
-bool is_ascii_alnum_or_apostrophe(unsigned char ch) {
-    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '\'';
-}
-
-std::string lowercase_ascii(std::string value) {
-    for (char & ch : value) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return value;
-}
-
-std::vector<uint32_t> utf8_codepoints(std::string_view text, std::string_view label) {
-    std::vector<uint32_t> out;
-    out.reserve(engine::text::utf8_codepoint_count(text, label));
-    for (size_t pos = 0; pos < text.size();) {
-        const auto ch = static_cast<unsigned char>(text[pos]);
-        size_t width = 0;
-        uint32_t codepoint = 0;
-        if (ch <= 0x7FU) {
-            width = 1;
-            codepoint = ch;
-        } else if ((ch & 0xE0U) == 0xC0U) {
-            width = 2;
-            codepoint = ch & 0x1FU;
-        } else if ((ch & 0xF0U) == 0xE0U) {
-            width = 3;
-            codepoint = ch & 0x0FU;
-        } else if ((ch & 0xF8U) == 0xF0U) {
-            width = 4;
-            codepoint = ch & 0x07U;
-        } else {
-            throw std::runtime_error(std::string(label) + " contains invalid UTF-8");
-        }
-        if (pos + width > text.size()) {
-            throw std::runtime_error(std::string(label) + " contains truncated UTF-8");
-        }
-        for (size_t i = 1; i < width; ++i) {
-            const auto cont = static_cast<unsigned char>(text[pos + i]);
-            if (!engine::text::is_utf8_continuation(cont)) {
-                throw std::runtime_error(std::string(label) + " contains invalid UTF-8 continuation byte");
-            }
-            codepoint = (codepoint << 6U) | (cont & 0x3FU);
-        }
-        out.push_back(codepoint);
-        pos += width;
-    }
-    return out;
-}
-
-bool is_japanese_codepoint(uint32_t codepoint) {
-    return (codepoint >= 0x3040U && codepoint <= 0x309FU) ||
-        (codepoint >= 0x30A0U && codepoint <= 0x30FFU) ||
-        (codepoint >= 0x4E00U && codepoint <= 0x9FFFU) ||
-        (codepoint >= 0x3400U && codepoint <= 0x4DBFU) ||
-        (codepoint >= 0xF900U && codepoint <= 0xFAFFU);
-}
-
 std::string detect_best_of_n_language(const std::string & text) {
-    const auto codepoints = utf8_codepoints(text, "MioTTS best_of_n text");
-    int64_t total = 0;
-    int64_t ja_count = 0;
-    int64_t en_count = 0;
-    for (const uint32_t cp : codepoints) {
-        if (cp == ' ' || cp == '\n' || cp == '\r' || cp == '\t') {
-            continue;
-        }
-        ++total;
-        if (is_japanese_codepoint(cp)) {
-            ++ja_count;
-        }
-        if (cp <= 0x7FU && is_ascii_alpha(static_cast<unsigned char>(cp))) {
-            ++en_count;
-        }
-    }
+    // These groups implement the existing best-of-N policy, not language identification.
+    static const std::vector<std::vector<text::CodepointRange>> groups{
+        {{0, 0x10FFFF}},
+        {text::kana, text::cjk_unified_ideographs_block, text::cjk_extension_a_block, text::cjk_compatibility_ideographs_block},
+        {text::ascii_upper, text::ascii_lower},
+        {{' ', ' '}, {'\n', '\n'}, {'\r', '\r'}, {'\t', '\t'}},
+    };
+    const auto counts = text::count_codepoints(text, groups);
+    const auto total = counts[0] - counts[3];
+    const auto ja_count = counts[1];
+    const auto en_count = counts[2];
     if (total == 0) {
         return "auto";
     }
@@ -411,15 +331,12 @@ double repeat_penalty(const std::vector<int32_t> & tokens) {
 
 int64_t approximate_phoneme_count(const std::string & text, const std::string & language) {
     if (language == "en") {
-        int64_t count = 0;
-        for (const unsigned char ch : text) {
-            if (is_ascii_alpha(ch) || (ch >= '0' && ch <= '9')) {
-                ++count;
-            }
-        }
-        return std::max<int64_t>(count, 1);
+        static const std::vector<std::vector<text::CodepointRange>> groups{
+            {text::ascii_upper, text::ascii_lower, text::ascii_digits},
+        };
+        return std::max<int64_t>(static_cast<int64_t>(text::count_codepoints(text, groups)[0]), 1);
     }
-    return std::max<int64_t>(static_cast<int64_t>(engine::text::utf8_codepoint_count(text, "MioTTS best_of_n text")), 1);
+    return std::max<int64_t>(static_cast<int64_t>(engine::text::count_codepoints(text)), 1);
 }
 
 double punctuation_bonus_seconds(const std::string & text) {
@@ -526,11 +443,11 @@ double silence_penalty(const std::vector<float> & audio, int sample_rate) {
 }
 
 std::vector<std::string> normalize_for_wer(const std::string & text) {
-    const auto lowered = lowercase_ascii(text);
+    const auto lowered = engine::io::lowercase_ascii(text);
     std::vector<std::string> words;
     std::string current;
     for (const unsigned char ch : lowered) {
-        if (is_ascii_alnum_or_apostrophe(ch)) {
+        if (text::is_ascii_alnum(ch) || ch == '\'') {
             current.push_back(static_cast<char>(ch));
         } else if (!current.empty()) {
             words.push_back(std::move(current));
@@ -543,18 +460,16 @@ std::vector<std::string> normalize_for_wer(const std::string & text) {
     return words;
 }
 
-std::vector<uint32_t> normalize_for_cer(const std::string & text) {
-    std::vector<uint32_t> out;
-    for (const uint32_t cp : utf8_codepoints(lowercase_ascii(text), "MioTTS best_of_n ASR text")) {
-        if ((cp <= 0x7FU && std::isalnum(static_cast<unsigned char>(cp)) != 0) || is_japanese_codepoint(cp)) {
-            out.push_back(cp);
-        }
-    }
-    return out;
+std::u32string normalize_for_cer(const std::string & text) {
+    static const std::vector<text::CodepointRange> ranges{
+        text::ascii_lower, text::ascii_digits, text::kana, text::cjk_unified_ideographs_block,
+        text::cjk_extension_a_block, text::cjk_compatibility_ideographs_block,
+    };
+    return text::filter_codepoints(engine::io::lowercase_ascii(text), ranges);
 }
 
 template <typename T>
-int64_t edit_distance(const std::vector<T> & ref, const std::vector<T> & hyp) {
+int64_t edit_distance(const T & ref, const T & hyp) {
     if (ref.empty()) {
         return static_cast<int64_t>(hyp.size());
     }
@@ -733,8 +648,12 @@ runtime::TaskResult MioTTSSession::run(const runtime::TaskRequest & request) {
     if (!request.text_input.has_value() || request.text_input->text.empty()) {
         throw std::runtime_error("MioTTS run() requires text_input");
     }
-    const auto text_length = static_cast<int64_t>(
-        engine::text::utf8_codepoint_count(request.text_input->text, "MioTTS text_input"));
+    int64_t text_length;
+    try {
+        text_length = static_cast<int64_t>(engine::text::count_codepoints(request.text_input->text));
+    } catch (const std::invalid_argument & error) {
+        throw runtime::InvalidRequestError(std::string("MioTTS text_input is not valid UTF-8: ") + error.what());
+    }
     const auto text_chunk_size_override = engine::text::parse_text_chunk_size_override(request.options);
     engine::debug::trace_log_scalar("miotts.text_length", text_length);
     if (!request.voice.has_value() || !request.voice->speaker.has_value() ||
@@ -771,7 +690,7 @@ runtime::TaskResult MioTTSSession::run(const runtime::TaskRequest & request) {
         engine::debug::trace_log_scalar(prefix + ".text", text_chunks[chunk_index]);
         engine::debug::trace_log_scalar(
             prefix + ".length",
-            static_cast<int64_t>(engine::text::utf8_codepoint_count(text_chunks[chunk_index], "MioTTS text chunk")));
+            static_cast<int64_t>(engine::text::count_codepoints(text_chunks[chunk_index])));
     }
     timing_start = Clock::now();
     const auto global = global_reference_->embedding_for_reference(reference_audio);
@@ -867,12 +786,12 @@ runtime::TaskResult MioTTSSession::run(const runtime::TaskRequest & request) {
                     asr_request.text_input = runtime::Transcript{"", "Japanese"};
                 }
                 const auto asr_start = Clock::now();
-                const auto asr_result = asr.run(asr_request);
+                auto asr_result = asr.run(asr_request);
                 best_of_n_asr_ms += engine::debug::elapsed_ms(asr_start);
                 if (!asr_result.text_output.has_value()) {
                     throw std::runtime_error("MioTTS best-of-n ASR did not produce text_output");
                 }
-                candidate.asr_text = asr_result.text_output->text;
+                candidate.asr_text = text::repair_utf8(asr_result.text_output->text);
                 candidate.asr_error = asr_error(text_chunks[chunk_index], candidate.asr_text, scoring_language);
                 const double heuristic =
                     kBestOfNLengthWeight * candidate.length_penalty +

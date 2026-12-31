@@ -108,22 +108,23 @@ std::string english_cardinal_from_digits(std::string_view digits) {
     return english_cardinal(value);
 }
 
+// Four-digit years in pairs, like wetext's date grammar: 1850 -> "eighteen
+// fifty", 1905 -> "nineteen oh five", 1900 -> "nineteen hundred". The first
+// ten years of a millennium keep "thousand" (2000 -> "two thousand",
+// 2005 -> "two thousand five").
 std::string english_year(int value) {
-    if (value >= 1900 && value <= 1999) {
-        const int rest = value - 1900;
-        return rest == 0 ? "nineteen hundred" : "nineteen " + english_cardinal_under_1000(rest);
+    if (value < 1000 || value > 9999 || value % 1000 < 10) {
+        return english_cardinal(value);
     }
-    if (value >= 2000 && value <= 2099) {
-        const int rest = value - 2000;
-        if (rest == 0) {
-            return "two thousand";
-        }
-        if (rest < 10) {
-            return "two thousand " + english_cardinal_under_1000(rest);
-        }
-        return "twenty " + english_cardinal_under_1000(rest);
+    const int century = value / 100;
+    const int rest = value % 100;
+    if (rest == 0) {
+        return english_cardinal_under_1000(century) + " hundred";
     }
-    return english_cardinal(value);
+    if (rest < 10) {
+        return english_cardinal_under_1000(century) + " oh " + english_cardinal_under_1000(rest);
+    }
+    return english_cardinal_under_1000(century) + " " + english_cardinal_under_1000(rest);
 }
 
 std::string english_ordinal(int64_t value) {
@@ -492,20 +493,34 @@ std::string normalize_english_numbers(std::string text) {
         "january", "february", "march", "april", "may", "june",
         "july", "august", "september", "october", "november", "december",
     };
+    const auto numeric_date = [](const std::string & whole, const std::string & year_digits,
+                                 const std::string & month_digits, const std::string & day_digits) {
+        int64_t year = 0;
+        int64_t month = 0;
+        int64_t day = 0;
+        if (!parse_non_negative_i64(year_digits, year) ||
+            !parse_non_negative_i64(month_digits, month) || month < 1 || month > 12 ||
+            !parse_non_negative_i64(day_digits, day) || day < 1 || day > 31) {
+            return whole;
+        }
+        return "the " + english_ordinal(day) + " of " + kMonths[month - 1] + " " +
+               english_year(static_cast<int>(year));
+    };
     text = normalize_english_regex(
         std::move(text),
         std::regex(R"(\b(\d{4})/(\d{1,2})/(\d{1,2})\b)"),
-        [](const std::smatch & match) {
-            int64_t year = 0;
-            int64_t month = 0;
-            int64_t day = 0;
-            if (!parse_non_negative_i64(match[1].str(), year) ||
-                !parse_non_negative_i64(match[2].str(), month) || month < 1 || month > 12 ||
-                !parse_non_negative_i64(match[3].str(), day) || day < 1 || day > 31) {
-                return match[0].str();
-            }
-            return "the " + english_ordinal(day) + " of " + kMonths[month - 1] + " " +
-                   english_year(static_cast<int>(year));
+        [&](const std::smatch & match) {
+            return numeric_date(match[0].str(), match[1].str(), match[2].str(), match[3].str());
+        });
+    // wetext reads "2024-10-01" and "2024.10.01" the same way. Both separators
+    // must be the same, and a longer run of digits, dots or dashes around the
+    // date ("1.2024.10.01", "2024-10-01-7") is left alone.
+    text = normalize_english_regex(
+        std::move(text),
+        std::regex(R"((^|[^0-9.-])\b(\d{4})([.-])(\d{1,2})\3(\d{1,2})\b(?![.-]\d))"),
+        [&](const std::smatch & match) {
+            const std::string whole(match[2].first, match[5].second);
+            return match[1].str() + numeric_date(whole, match[2].str(), match[4].str(), match[5].str());
         });
     // Currency: "$50" -> "fifty dollars".
     text = normalize_english_regex(

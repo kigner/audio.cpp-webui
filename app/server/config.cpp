@@ -1,4 +1,5 @@
 #include "config.h"
+#include "cors.h"
 
 #include "../cli/args.h"
 #include "../cli/request.h"
@@ -13,6 +14,18 @@
 #include <utility>
 
 namespace minitts::server {
+
+namespace {
+engine::audio::AudioOutputOptions parse_audio_output(
+    const engine::io::json::Value & object, engine::audio::AudioOutputOptions options) {
+    options.output_gain_db = engine::io::json::optional_f32(object, "output_gain_db", options.output_gain_db);
+    options.ceiling_dbfs = engine::io::json::optional_f32(object, "ceiling_dbfs", options.ceiling_dbfs);
+    if (const auto * value = object.find("peak_policy"))
+        options.peak_policy = engine::audio::parse_wav_peak_policy(value->as_string());
+    options.validate();
+    return options;
+}
+}  // namespace
 
 // The request reader caps the artifact payloads of one request at the default
 // body limit, so the two have to move together.
@@ -238,7 +251,32 @@ ServerConfig parse_server_config(const std::filesystem::path & path, bool parall
     ServerConfig config;
     config.host = engine::io::json::optional_string(root, "host", config.host);
     config.port = engine::io::json::optional_i32(root, "port", config.port);
-    config.cors_origins = engine::io::json::optional_string(root, "cors_origins", config.cors_origins);
+    if (const auto * value = root.find("cors_origins")) {
+        if (value->is_string()) {
+            config.cors_origins = value->as_string();
+        } else if (value->is_array()) {
+            std::string joined;
+            for (size_t i = 0; i < value->as_array().size(); ++i) {
+                const auto & item = value->as_array()[i];
+                if (!item.is_string()) {
+                    throw std::runtime_error("server cors_origins array entries must be strings");
+                }
+                const auto & origin = item.as_string();
+                if (origin.find(',') != std::string::npos) {
+                    throw std::runtime_error(
+                        "server cors_origins array entry must not contain commas: " + origin);
+                }
+                if (i > 0) {
+                    joined.push_back(',');
+                }
+                joined += origin;
+            }
+            config.cors_origins = std::move(joined);
+        } else {
+            throw std::runtime_error("server cors_origins must be a string or array of strings");
+        }
+    }
+    (void) CorsOriginPolicy::parse(config.cors_origins);
     config.ui_enabled = engine::io::json::optional_bool(root, "ui", config.ui_enabled);
     config.ui_requested = engine::io::json::optional_bool(root, "ui", false);
     config.ui_management = engine::io::json::optional_bool(root, "ui_management", config.ui_management);
@@ -248,6 +286,7 @@ ServerConfig parse_server_config(const std::filesystem::path & path, bool parall
         }
         config.models_root = resolve_path(base, value->as_string());
     }
+    config.audio_output = parse_audio_output(root, config.audio_output);
     config.backend_explicit = root.find("backend") != nullptr;
     config.backend = parse_server_backend(engine::io::json::optional_string(root, "backend", "cuda"));
     config.backend_impl = engine::io::json::optional_string(root, "backend_impl", "");
@@ -265,11 +304,17 @@ ServerConfig parse_server_config(const std::filesystem::path & path, bool parall
     config.device = engine::io::json::optional_i32(root, "device", config.device);
     config.threads = engine::io::json::optional_i32(root, "threads", config.threads);
     config.lazy_load = engine::io::json::optional_bool(root, "lazy_load", config.lazy_load);
+    config.eager_load_thread = engine::io::json::optional_bool(root, "eager_load_thread", config.eager_load_thread);
     config.log_request_body = engine::io::json::optional_bool(root, "log_request_body", config.log_request_body);
     if (const auto * value = root.find("max_request_body_bytes")) {
         config.max_request_body_bytes = parse_max_request_body_bytes(*value);
     }
     config.busy_timeout_ms = engine::io::json::optional_i32(root, "busy_timeout_ms", config.busy_timeout_ms);
+    if (const auto * value = root.find("cancel_on_disconnect"); value != nullptr && value->is_bool()) {
+        config.cancel_on_disconnect = value->as_bool();
+    }
+    config.stream_send_timeout_ms =
+        live_ingest_ms(root, "stream_send_timeout_ms", config.stream_send_timeout_ms, "server");
     config.max_loaded_models = engine::io::json::optional_i32(root, "max_loaded_models", config.max_loaded_models);
     config.idle_unload_ms = engine::io::json::optional_i32(root, "idle_unload_ms", config.idle_unload_ms);
     config.min_free_memory_mb = engine::io::json::optional_i32(root, "min_free_memory_mb", config.min_free_memory_mb);
@@ -413,6 +458,9 @@ ServerConfig parse_server_config(const std::filesystem::path & path, bool parall
         }
         if (const auto * value = item.find("weight")) {
             model.weight_id = value->as_string();
+        }
+        if (item.find("output_gain_db") || item.find("peak_policy") || item.find("ceiling_dbfs")) {
+            model.audio_output = parse_audio_output(item, config.audio_output);
         }
         model.load_options = options_from_object(item.find("load_options"));
         model.session_options = options_from_object(item.find("session_options"));
@@ -644,6 +692,7 @@ void inherit_configured_model_fields(const ServerModelConfig & configured, Serve
     if (configured.family != model.family || configured.task != model.task) {
         return;
     }
+    model.audio_output = configured.audio_output;
     model.busy_timeout_ms = configured.busy_timeout_ms;
     model.live_ingest = configured.live_ingest;
     model.default_request_options = configured.default_request_options;

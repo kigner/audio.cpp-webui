@@ -82,6 +82,16 @@ RoPEConfig make_layer_rope_config(const DecoderLayerConfig & config, int64_t dim
     return rope;
 }
 
+LinearConfig projection_linear_config(
+    const DecoderLayerConfig & config,
+    int64_t in_features,
+    int64_t out_features,
+    bool use_bias) {
+    LinearConfig out{in_features, out_features, use_bias, config.projection_precision};
+    out.metal_q8_0_pair_lowering = config.runtime.projection.metal_q8_0_pair_lowering;
+    return out;
+}
+
 core::TensorValue reshape_decoder_heads(
     core::ModuleBuildContext & ctx,
     const core::TensorValue & input,
@@ -179,7 +189,8 @@ core::TensorValue flash_attention_from_grouped_heads(
     const core::TensorValue & v_heads,
     float scale,
     const core::TensorValue & attention_mask,
-    ggml_prec precision) {
+    ggml_prec precision,
+    bool vulkan_kq_max_offset = false) {
     if (!core::has_backend_addressable_layout(q_heads.tensor) ||
         !core::has_backend_addressable_layout(k_heads.tensor) ||
         !core::has_backend_addressable_layout(v_heads.tensor)) {
@@ -195,6 +206,9 @@ core::TensorValue flash_attention_from_grouped_heads(
         0.0F,
         0.0F);
     ggml_flash_attn_ext_set_prec(flash, precision);
+    if (vulkan_kq_max_offset && ctx.backend_type == core::BackendType::Vulkan) {
+        ggml_flash_attn_ext_set_lowering(flash, GGML_FLASH_ATTN_EXT_LOWERING_VULKAN_KQ_MAX_OFFSET);
+    }
     return core::wrap_tensor(
         flash,
         core::TensorShape::from_dims(
@@ -209,7 +223,8 @@ core::TensorValue flash_attention_from_grouped_heads_view_kv(
     const core::TensorValue & v_heads,
     float scale,
     const core::TensorValue & attention_mask,
-    ggml_prec precision) {
+    ggml_prec precision,
+    bool vulkan_kq_max_offset = false) {
     const auto q_contiguous = core::ensure_backend_addressable_layout(ctx, q_heads);
     auto * flash = ggml_flash_attn_ext(
         ctx.ggml,
@@ -221,6 +236,9 @@ core::TensorValue flash_attention_from_grouped_heads_view_kv(
         0.0F,
         0.0F);
     ggml_flash_attn_ext_set_prec(flash, precision);
+    if (vulkan_kq_max_offset && ctx.backend_type == core::BackendType::Vulkan) {
+        ggml_flash_attn_ext_set_lowering(flash, GGML_FLASH_ATTN_EXT_LOWERING_VULKAN_KQ_MAX_OFFSET);
+    }
     return core::wrap_tensor(
         flash,
         core::TensorShape::from_dims(
@@ -344,12 +362,11 @@ QKVProjections build_qkv_projections(
             throw std::runtime_error("Qwen packed QKV layout requires self_attention.qkv_weight");
         }
         auto qkv = LinearModule(
-                       {
+                       projection_linear_config(
+                           config,
                            config.hidden_size,
                            q_out + kv_out * 2,
-                           weights.self_attention.qkv_bias.has_value(),
-                           config.projection_precision,
-                       })
+                           weights.self_attention.qkv_bias.has_value()))
                        .build(ctx, input, {*weights.self_attention.qkv_weight, weights.self_attention.qkv_bias});
         return {
             SliceModule({2, 0, q_out}).build(ctx, qkv),
@@ -358,38 +375,35 @@ QKVProjections build_qkv_projections(
         };
     }
     auto q = LinearModule(
-                 {
+                 projection_linear_config(
+                     config,
                      config.hidden_size,
                      config.num_attention_heads * dim,
-                     weights.self_attention.q_bias.has_value(),
-                     config.projection_precision,
-                 })
+                     weights.self_attention.q_bias.has_value()))
                  .build(
                      ctx,
                      input,
-                     {weights.self_attention.q_weight, weights.self_attention.q_bias});
+                     {weights.self_attention.q_weight, weights.self_attention.q_bias, weights.attention_input_factors[0]});
     auto k = LinearModule(
-                 {
+                 projection_linear_config(
+                     config,
                      config.hidden_size,
                      config.num_key_value_heads * dim,
-                     weights.self_attention.k_bias.has_value(),
-                     config.projection_precision,
-                 })
+                     weights.self_attention.k_bias.has_value()))
                  .build(
                      ctx,
                      input,
-                     {weights.self_attention.k_weight, weights.self_attention.k_bias});
+                     {weights.self_attention.k_weight, weights.self_attention.k_bias, weights.attention_input_factors[1]});
     auto v = LinearModule(
-                 {
+                 projection_linear_config(
+                     config,
                      config.hidden_size,
                      config.num_key_value_heads * dim,
-                     weights.self_attention.v_bias.has_value(),
-                     config.projection_precision,
-                 })
+                     weights.self_attention.v_bias.has_value()))
                  .build(
                      ctx,
                      input,
-                     {weights.self_attention.v_weight, weights.self_attention.v_bias});
+                     {weights.self_attention.v_weight, weights.self_attention.v_bias, weights.attention_input_factors[2]});
     return {q, k, v};
 }
 
@@ -423,14 +437,24 @@ core::TensorValue build_mlp(
     const core::TensorValue & input,
     const DecoderLayerConfig & config,
     const DecoderMLPWeights & weights) {
+    const auto project_down = [&](const core::TensorValue & gated) {
+        LinearConfig down_config = projection_linear_config(
+            config, config.intermediate_size, config.hidden_size, weights.down_proj.bias.has_value());
+        if (config.runtime.mlp.vulkan_q4_0_down_f32_input && ctx.backend_type == core::BackendType::Vulkan &&
+            weights.down_proj.weight.type == GGML_TYPE_Q4_0 && gated.type == GGML_TYPE_F32) {
+            down_config.precision = GGML_PREC_F32;
+            down_config.vulkan_q4_0_f32_activation_lowering = true;
+        }
+        return LinearModule(down_config).build(
+            ctx, gated, require_linear(weights.down_proj, false, "QwenMLPWeights.down_proj"));
+    };
     if (config.runtime.mlp.mode == DecoderMLPMode::Exact) {
         auto gate = LinearModule(
-                        {
+                        projection_linear_config(
+                            config,
                             config.hidden_size,
                             config.intermediate_size,
-                            weights.gate_proj.bias.has_value(),
-                            config.projection_precision,
-                        })
+                            weights.gate_proj.bias.has_value()))
                         .build(ctx, input, require_linear(weights.gate_proj, false, "QwenMLPWeights.gate_proj"));
         if (config.activation_cast.enabled && config.activation_cast.after_mlp_projection) {
             gate = activation_cast(ctx, gate, config.activation_cast);
@@ -440,12 +464,11 @@ core::TensorValue build_mlp(
             gate = activation_cast(ctx, gate, config.activation_cast);
         }
         auto up = LinearModule(
-                      {
+                      projection_linear_config(
+                          config,
                           config.hidden_size,
                           config.intermediate_size,
-                          weights.up_proj.bias.has_value(),
-                          config.projection_precision,
-                      })
+                          weights.up_proj.bias.has_value()))
                       .build(ctx, input, require_linear(weights.up_proj, false, "QwenMLPWeights.up_proj"));
         if (config.activation_cast.enabled && config.activation_cast.after_mlp_projection) {
             up = activation_cast(ctx, up, config.activation_cast);
@@ -454,14 +477,7 @@ core::TensorValue build_mlp(
         if (config.activation_cast.enabled && config.activation_cast.after_mlp_mul) {
             gated = activation_cast(ctx, gated, config.activation_cast);
         }
-        auto down = LinearModule(
-                        {
-                            config.intermediate_size,
-                            config.hidden_size,
-                            weights.down_proj.bias.has_value(),
-                            config.projection_precision,
-                        })
-                        .build(ctx, gated, require_linear(weights.down_proj, false, "QwenMLPWeights.down_proj"));
+        auto down = project_down(gated);
         if (config.activation_cast.enabled && config.activation_cast.after_mlp_projection) {
             down = activation_cast(ctx, down, config.activation_cast);
         }
@@ -477,12 +493,11 @@ core::TensorValue build_mlp(
             throw std::runtime_error("QwenMLPWeights.gate_up_proj is required for packed gate/up mode");
         }
         auto gate_up = LinearModule(
-                           {
+                           projection_linear_config(
+                               config,
                                config.hidden_size,
                                config.intermediate_size * 2,
-                               weights.gate_up_proj->bias.has_value(),
-                               config.projection_precision,
-                           })
+                               weights.gate_up_proj->bias.has_value()))
                            .build(
                                ctx,
                                input,
@@ -492,20 +507,18 @@ core::TensorValue build_mlp(
         up = SliceModule({2, config.intermediate_size, config.intermediate_size}).build(ctx, gate_up);
     } else {
         gate = LinearModule(
-                   {
+                   projection_linear_config(
+                       config,
                        config.hidden_size,
                        config.intermediate_size,
-                       weights.gate_proj.bias.has_value(),
-                       config.projection_precision,
-                   })
+                       weights.gate_proj.bias.has_value()))
                    .build(ctx, input, require_linear(weights.gate_proj, false, "QwenMLPWeights.gate_proj"));
         up = LinearModule(
-                 {
+                 projection_linear_config(
+                     config,
                      config.hidden_size,
                      config.intermediate_size,
-                     weights.up_proj.bias.has_value(),
-                     config.projection_precision,
-                 })
+                     weights.up_proj.bias.has_value()))
                  .build(ctx, input, require_linear(weights.up_proj, false, "QwenMLPWeights.up_proj"));
     }
     const bool can_use_fused_swiglu =
@@ -542,14 +555,7 @@ core::TensorValue build_mlp(
             gated = activation_cast(ctx, gated, config.activation_cast);
         }
     }
-    auto down = LinearModule(
-                    {
-                        config.intermediate_size,
-                        config.hidden_size,
-                        weights.down_proj.bias.has_value(),
-                        config.projection_precision,
-                    })
-                    .build(ctx, gated, require_linear(weights.down_proj, false, "QwenMLPWeights.down_proj"));
+    auto down = project_down(gated);
     if (config.activation_cast.enabled && config.activation_cast.after_mlp_projection) {
         down = activation_cast(ctx, down, config.activation_cast);
     }
@@ -670,7 +676,8 @@ DecoderLayerOutputs DecoderLayerModule::build(
             v_heads,
             attention_scale,
             *attention_mask,
-            config_.attention_precision);
+            config_.attention_precision,
+            config_.runtime.attention.vulkan_kq_max_offset);
     } else if (allow_flash && attention_mask.has_value() && use_prefix_flash) {
         q_heads = core::wrap_tensor(ggml_cont(ctx.ggml, q_heads.tensor), q_heads.shape, q_heads.type);
         auto k_heads = TransposeModule({{0, 2, 1, 3}, all_k.shape.rank}).build(ctx, all_k);
@@ -682,7 +689,8 @@ DecoderLayerOutputs DecoderLayerModule::build(
             v_heads,
             attention_scale,
             *attention_mask,
-            config_.attention_precision);
+            config_.attention_precision,
+            config_.runtime.attention.vulkan_kq_max_offset);
     } else if (allow_flash && attention_mask.has_value() && !prefix_key.has_value() &&
                config_.runtime.attention.prefill_mode == DecoderAttentionMode::FlashGrouped) {
         q_heads = core::wrap_tensor(ggml_cont(ctx.ggml, q_heads.tensor), q_heads.shape, q_heads.type);
@@ -697,7 +705,8 @@ DecoderLayerOutputs DecoderLayerModule::build(
             v_heads,
             attention_scale,
             *attention_mask,
-            config_.attention_precision);
+            config_.attention_precision,
+            config_.runtime.attention.vulkan_kq_max_offset);
     } else {
         auto k_heads = repeat_kv_heads(
             ctx,
@@ -719,16 +728,15 @@ DecoderLayerOutputs DecoderLayerModule::build(
         core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], config_.num_attention_heads * dim}));
 
     auto attn_out = LinearModule(
-                        {
+                        projection_linear_config(
+                            config_,
                             config_.num_attention_heads * dim,
                             config_.hidden_size,
-                            weights.self_attention.out_bias.has_value(),
-                            config_.projection_precision,
-                        })
+                            weights.self_attention.out_bias.has_value()))
                         .build(
                             ctx,
                             context,
-                            {weights.self_attention.out_weight, weights.self_attention.out_bias});
+                            {weights.self_attention.out_weight, weights.self_attention.out_bias, weights.attention_input_factors[3]});
     if (config_.activation_cast.enabled && config_.activation_cast.after_attention_output) {
         attn_out = activation_cast(ctx, attn_out, config_.activation_cast);
     }
@@ -773,7 +781,7 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail(
     const std::optional<core::TensorValue> & cache_slot,
     const core::TensorValue & attention_mask) const {
     return build_static_cache_impl(ctx, graph, input, positions, weights, cache_key, cache_value,
-                                   cache_slot, attention_mask, false);
+                                   cache_slot, &attention_mask, StaticCacheBuildMode::Tail);
 }
 
 DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_block(
@@ -787,7 +795,20 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_block(
     const std::optional<core::TensorValue> & cache_slot,
     const core::TensorValue & attention_mask) const {
     return build_static_cache_impl(ctx, graph, input, positions, weights, cache_key, cache_value,
-                                   cache_slot, attention_mask, true);
+                                   cache_slot, &attention_mask, StaticCacheBuildMode::Block);
+}
+
+void DecoderLayerModule::build_with_static_cache_write_only(
+    core::ModuleBuildContext & ctx,
+    ggml_cgraph * graph,
+    const core::TensorValue & input,
+    const core::TensorValue & positions,
+    const DecoderLayerWeights & weights,
+    const core::TensorValue & cache_key,
+    const core::TensorValue & cache_value,
+    const std::optional<core::TensorValue> & cache_slot) const {
+    (void)build_static_cache_impl(ctx, graph, input, positions, weights, cache_key, cache_value,
+                                  cache_slot, nullptr, StaticCacheBuildMode::WriteOnly);
 }
 
 DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
@@ -799,10 +820,10 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
     const core::TensorValue & cache_key,
     const core::TensorValue & cache_value,
     const std::optional<core::TensorValue> & cache_slot,
-    const core::TensorValue & attention_mask,
-    bool block) const {
+    const core::TensorValue * attention_mask,
+    StaticCacheBuildMode mode) const {
     validate_sequence_input(input, config_.hidden_size, "input");
-    if (block && (input.shape.dims[0] != 1 ||
+    if (mode == StaticCacheBuildMode::Block && (input.shape.dims[0] != 1 ||
         config_.runtime.static_cache.update_mode != DecoderStaticCacheUpdateMode::DirectSetRows)) {
         throw std::runtime_error("Qwen static-cache blocks require a single sequence and DirectSetRows");
     }
@@ -864,10 +885,10 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
                 ? FastKVSetRowsMode::BackendViewOptimized
                 : FastKVSetRowsMode::Exact,
         });
-        attention_key_cache = block ? set_rows.build_block(ctx, cache_key, k, *cache_slot)
-                                    : set_rows.build(ctx, cache_key, k, *cache_slot);
-        attention_value_cache = block ? set_rows.build_block(ctx, cache_value, v, *cache_slot)
-                                      : set_rows.build(ctx, cache_value, v, *cache_slot);
+        attention_key_cache = mode == StaticCacheBuildMode::Block ? set_rows.build_block(ctx, cache_key, k, *cache_slot)
+                                                                  : set_rows.build(ctx, cache_key, k, *cache_slot);
+        attention_value_cache = mode == StaticCacheBuildMode::Block ? set_rows.build_block(ctx, cache_value, v, *cache_slot)
+                                                                    : set_rows.build(ctx, cache_value, v, *cache_slot);
         if (config_.activation_cast.enabled && config_.activation_cast.after_static_cache_update) {
             attention_key_cache = activation_cast(ctx, attention_key_cache, config_.activation_cast);
             attention_value_cache = activation_cast(ctx, attention_value_cache, config_.activation_cast);
@@ -878,6 +899,13 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
         stored_value = cache_view(ctx, cache_value, scratch_slot, 1, config_.num_key_value_heads, dim);
         ggml_build_forward_expand(graph, ggml_cpy(ctx.ggml, k.tensor, stored_key.tensor));
         ggml_build_forward_expand(graph, ggml_cpy(ctx.ggml, v.tensor, stored_value.tensor));
+    }
+    if (mode == StaticCacheBuildMode::WriteOnly) {
+        if (config_.runtime.static_cache.update_mode == DecoderStaticCacheUpdateMode::DirectSetRows) {
+            ggml_build_forward_expand(graph, attention_key_cache.tensor);
+            ggml_build_forward_expand(graph, attention_value_cache.tensor);
+        }
+        return {};
     }
 
     auto q_heads = TransposeModule({{0, 2, 1, 3}, q.shape.rank}).build(ctx, q);
@@ -903,13 +931,13 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
             attention_scale,
             config_.num_attention_heads,
             config_.num_key_value_heads,
-            attention_mask);
+            *attention_mask);
     } else if (!allow_flash ||
                config_.runtime.attention.static_mode == DecoderAttentionMode::ManualRepeat ||
                config_.runtime.attention.static_mode == DecoderAttentionMode::ManualRepeatThenGroupedQuery) {
         k_heads = repeat_kv_heads(ctx, k_heads, kv_repeats);
         v_heads = repeat_kv_heads(ctx, v_heads, kv_repeats);
-        context = attention_from_heads(ctx, q_heads, k_heads, v_heads, attention_scale, attention_mask);
+        context = attention_from_heads(ctx, q_heads, k_heads, v_heads, attention_scale, *attention_mask);
     } else if (config_.runtime.attention.static_mode == DecoderAttentionMode::FlashGroupedViewKV) {
         context = flash_attention_from_grouped_heads_view_kv(
             ctx,
@@ -917,8 +945,9 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
             k_heads,
             v_heads,
             attention_scale,
-            attention_mask,
-            config_.attention_precision);
+            *attention_mask,
+            config_.attention_precision,
+            config_.runtime.attention.vulkan_kq_max_offset);
     } else {
         k_heads = core::wrap_tensor(ggml_cont(ctx.ggml, k_heads.tensor), k_heads.shape, k_heads.type);
         v_heads = core::wrap_tensor(ggml_cont(ctx.ggml, v_heads.tensor), v_heads.shape, v_heads.type);
@@ -928,8 +957,9 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
             k_heads,
             v_heads,
             attention_scale,
-            attention_mask,
-            config_.attention_precision);
+            *attention_mask,
+            config_.attention_precision,
+            config_.runtime.attention.vulkan_kq_max_offset);
     }
     if (config_.activation_cast.enabled && config_.activation_cast.after_attention) {
         context = activation_cast(ctx, context, config_.activation_cast);
@@ -938,19 +968,19 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
     context = core::reshape_tensor(
         ctx,
         context,
-        core::TensorShape::from_dims({1, block ? input.shape.dims[1] : 1, config_.num_attention_heads * dim}));
+        core::TensorShape::from_dims(
+            {1, mode == StaticCacheBuildMode::Block ? input.shape.dims[1] : 1, config_.num_attention_heads * dim}));
 
     auto attn_out = LinearModule(
-                        {
+                        projection_linear_config(
+                            config_,
                             config_.num_attention_heads * dim,
                             config_.hidden_size,
-                            weights.self_attention.out_bias.has_value(),
-                            config_.projection_precision,
-                        })
+                            weights.self_attention.out_bias.has_value()))
                         .build(
                             ctx,
                             context,
-                            {weights.self_attention.out_weight, weights.self_attention.out_bias});
+                            {weights.self_attention.out_weight, weights.self_attention.out_bias, weights.attention_input_factors[3]});
     if (config_.activation_cast.enabled && config_.activation_cast.after_attention_output) {
         attn_out = activation_cast(ctx, attn_out, config_.activation_cast);
     }
@@ -1093,7 +1123,8 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
             v_heads,
             attention_scale,
             attention_mask,
-            config_.attention_precision);
+            config_.attention_precision,
+            config_.runtime.attention.vulkan_kq_max_offset);
     } else {
         k_heads = core::wrap_tensor(ggml_cont(ctx.ggml, k_heads.tensor), k_heads.shape, k_heads.type);
         v_heads = core::wrap_tensor(ggml_cont(ctx.ggml, v_heads.tensor), v_heads.shape, v_heads.type);
@@ -1104,7 +1135,8 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
             v_heads,
             attention_scale,
             attention_mask,
-            config_.attention_precision);
+            config_.attention_precision,
+            config_.runtime.attention.vulkan_kq_max_offset);
     }
     if (config_.activation_cast.enabled && config_.activation_cast.after_attention) {
         context = activation_cast(ctx, context, config_.activation_cast);
@@ -1116,16 +1148,15 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
         core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], config_.num_attention_heads * dim}));
 
     auto attn_out = LinearModule(
-                        {
+                        projection_linear_config(
+                            config_,
                             config_.num_attention_heads * dim,
                             config_.hidden_size,
-                            weights.self_attention.out_bias.has_value(),
-                            config_.projection_precision,
-                        })
+                            weights.self_attention.out_bias.has_value()))
                         .build(
                             ctx,
                             context,
-                            {weights.self_attention.out_weight, weights.self_attention.out_bias});
+                            {weights.self_attention.out_weight, weights.self_attention.out_bias, weights.attention_input_factors[3]});
     if (config_.activation_cast.enabled && config_.activation_cast.after_attention_output) {
         attn_out = activation_cast(ctx, attn_out, config_.activation_cast);
     }

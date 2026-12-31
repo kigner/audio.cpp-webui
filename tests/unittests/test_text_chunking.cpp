@@ -1,6 +1,9 @@
 // Default-mode text chunking regression: CJK text (no ASCII spaces) must still
 // split at the codepoint budget, with full-width punctuation as word boundaries.
+#include "engine/framework/decoders/word_timestamps.h"
 #include "engine/framework/text/chunking.h"
+
+#include "../text/word_cases.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -38,7 +41,26 @@ void check_chunks(const std::string & text, int64_t budget, size_t min_chunks, c
 }  // namespace
 
 int main() {
+    using namespace engine::decoders;
     using engine::text::parse_text_chunk_size_override;
+    using engine::text::split_words;
+    using engine::text::WordSplit;
+    require(split_words("  a\x1c" "b\u3000c") == std::vector<std::string>{"a","b","c"}, "extended spaces");
+    require(split_words(U"a\ufeffb\u0085c", WordSplit::JavascriptWhitespace) ==
+            std::vector<std::u32string>{U"a", U"b\u0085c"}, "ECMAScript whitespace");
+    for (const auto & test : engine::test::word_cases) {
+        std::vector<engine::runtime::WordTimestamp> times;
+        append_word_timestamps(times, test.pieces.size(), [&](size_t i) { return WordPiece{test.pieces[i]}; },
+            [](size_t i, size_t j) { return engine::runtime::TimeSpan{int64_t(i), int64_t(j + 1)}; },
+            WordBoundary::SpacesAndUnspacedScripts, MarkerTiming::IncludeSentencePiece);
+        require(times.size() == test.words.size(), std::string(test.name) + " word count");
+        for (size_t i = 0; i < times.size(); ++i) {
+            const auto & expected = test.words[i];
+            require(times[i].word == expected.text && times[i].span.start_sample == int64_t(expected.first) &&
+                    times[i].span.end_sample == int64_t(expected.last + 1),
+                    std::string(test.name) + " word and span " + std::to_string(i));
+        }
+    }
     require(!parse_text_chunk_size_override({}).has_value(), "omitted budget stays unset");
     for (const std::string key : {"text_chunk_size", "chunk_size"}) {
         require(!parse_text_chunk_size_override({{key, ""}}).has_value(), key + ": empty budget stays unset");
@@ -95,6 +117,13 @@ int main() {
         require(chunks[1] == "How are you today?", "second latin chunk verbatim");
     }
 
+    // A sentence that ends exactly at the budget ends the chunk; it used to be cut back to its last clause break.
+    for (const auto mode : {engine::text::TextChunkMode::Default, engine::text::TextChunkMode::TagAware}) {
+        const auto chunks = engine::text::split_text_chunks("One two, three four. Five six.", 20, mode);
+        require(chunks == std::vector<std::string>{"One two, three four.", "Five six."},
+                "a sentence at the budget is one chunk: " + (chunks.empty() ? std::string() : chunks[0]));
+    }
+
     // A CJK run without punctuation has no word boundary. It is cut into equal
     // pieces that fit the budget instead of coming back as one over-budget
     // chunk; a Latin word longer than the budget still stays whole.
@@ -145,6 +174,30 @@ int main() {
         for (const auto & c : got) shown += "[" + c + "]";
         require(got == want, "tag_aware " + text + " -> " + shown);
     };
+    using engine::text::TextChunkMode;
+    using engine::text::split_text_chunks;
+    for (const auto mode : {TextChunkMode::Japanese, TextChunkMode::Endline}) {
+        require(split_text_chunks(u8"価格は19.99ドルですが、続きます。", 14, mode) ==
+                    std::vector<std::string>{u8"価格は19.", u8"99ドルですが、続きます。"},
+                "preserve Japanese and endline decimal boundaries");
+        require(split_text_chunks("19.99", 3, mode) == std::vector<std::string>{"19.", "99"},
+                "keep the hard limit when a decimal does not fit");
+        require(split_text_chunks(u8"今日は晴れ.明日は雨です。", 7, mode) ==
+                    std::vector<std::string>{u8"今日は晴れ.", u8"明日は雨です。"},
+                "keep the sentence break before Japanese text");
+        require(split_text_chunks(u8"来週です.2027年です。", 6, mode) ==
+                    std::vector<std::string>{u8"来週です.", u8"2027年で", u8"す。"},
+                "keep the sentence break before a year");
+        require(split_text_chunks(u8"Yes.你好。下一句", 6, mode) ==
+                    std::vector<std::string>{"Yes.", u8"你好。下一句"},
+                "keep the sentence break before Chinese text");
+    }
+
+    expect("I paid $19.99 today.", 12, {"I paid", "$19.99", "today."});
+    expect("Really?.5 liters?", 7, {"Really?", ".5", "liters?"});
+    expect("Hello.World again.", 8, {"Hello.", "World", "again."});
+    expect("Wait...Next stop.", 10, {"Wait...", "Next stop."});
+
     expect("He said \"stop.\" Then left.", 16, {"He said \"stop.\"", "Then left."});
     expect("He said 'stop.' Then left.", 16, {"He said 'stop.'", "Then left."});
     expect("He said \u201cstop.\u201d Then left.", 16, {"He said \u201cstop.\u201d", "Then left."});
@@ -179,6 +232,92 @@ int main() {
                     "tag_aware dialogue chunk opens with a closer: " + c);
         }
     }
+
+    // A leading parenthetical is a tag like any other: kept whole, attached to the text after it and said once,
+    // not copied onto every chunk.
+    {
+        for (const std::string lead : {"(The letter was never sent.)", "(laughs)"}) {
+            const auto chunks = tag_aware(
+                lead + " She read it again by the window. Then she read it once more. Then she put it away.", 40);
+            size_t said = 0;
+            std::string shown;
+            for (const auto & c : chunks) {
+                said += c.find(lead) != std::string::npos;
+                shown += "[" + c + "]";
+            }
+            require(chunks.size() > 1 && said == 1 && chunks[0].rfind(lead + " She", 0) == 0,
+                    "tag_aware leading parenthetical is said once, with its sentence: " + shown);
+        }
+    }
+
+    // Tag-aware mode is word_budget plus tag protection: the same words, CJK punctuation boundaries and CJK-run
+    // cuts, with every tag kept whole. A 532-codepoint Chinese passage with only commas until its final stop used to
+    // come back as one tag-aware chunk, over a 200-codepoint budget; it must chunk exactly as word_budget does.
+    {
+        const std::string passage =
+            "晋太元中，武陵人捕鱼为业，缘溪行，忘路之远近，忽逢桃花林，夹岸数百步，中无杂树，芳草鲜美，落英缤纷，渔人甚异之，复前行，"
+            "欲穷其林，林尽水源，便得一山，山有小口，仿佛若有光，便舍船，从口入，初极狭，才通人，复行数十步，豁然开朗，土地平旷，屋舍"
+            "俨然，有良田美池桑竹之属，阡陌交通，鸡犬相闻，其中往来种作，男女衣着，悉如外人，黄发垂髫，并怡然自乐，见渔人，乃大惊，问"
+            "所从来，具答之，便要还家，设酒杀鸡作食，村中闻有此人，咸来问讯，自云先世避秦时乱，率妻子邑人来此绝境，不复出焉，遂与外人"
+            "间隔，问今是何世，乃不知有汉，无论魏晋，此人一一为具言所闻，皆叹惋，余人各复延至其家，皆出酒食，停数日，辞去，此中人语云"
+            "，不足为外人道也，既出，得其船，便扶向路，处处志之，及郡下，诣太守，说如此，太守即遣人随其往，寻向所志，遂迷，不复得路，"
+            "南阳刘子骥，高尚士也，闻之，欣然规往，未果，寻病终，后遂无问津者，庆历四年春，滕子京谪守巴陵郡，越明年，政通人和，百废具"
+            "兴，乃重修岳阳楼，增其旧制，刻唐贤今人诗赋于其上，属予作文以记之，予观夫巴陵胜状，在洞庭一湖，衔远山，吞长江，浩浩汤汤，"
+            "横无际涯，朝晖夕阴，气象万千，此则岳阳楼之大观也，前人之述备矣，然则北通巫峡，南极潇湘，迁客骚人，多会。";
+        const auto words = engine::text::split_text_chunks(passage, 200, engine::text::TextChunkMode::Default);
+        const auto tags = tag_aware(passage, 200);
+        std::string shown;
+        for (const auto & c : tags) shown += "[" + c + "]";
+        require(words.size() == 3 && tags == words, "tag_aware CJK passage chunks as word_budget: " + shown);
+
+        // A bracket direction at the budget: word_budget cuts it at its spaces, tag_aware keeps it whole.
+        const std::string direction = "[whisper in small voice]";
+        const std::string text =
+            "The old keeper leaned across the table toward the frightened boy and the guttering lamp and the long "
+            "shadows on the wall and the rain that ran down the dark glass of the window and he said " + direction +
+            " they are already inside the house with us tonight.";
+        const auto cut = engine::text::split_text_chunks(text, 200, engine::text::TextChunkMode::Default);
+        require(cut.size() == 2 && cut[0].size() > 11 && cut[0].substr(cut[0].size() - 11) == "[whisper in",
+                "word_budget cuts the direction");
+        const auto kept = tag_aware(text, 200);
+        size_t whole = 0;
+        shown.clear();
+        for (const auto & c : kept) {
+            whole += c.find(direction) != std::string::npos;
+            shown += "[" + c + "]";
+        }
+        require(kept.size() == 2 && whole == 1, "tag_aware keeps the direction whole: " + shown);
+
+        // The same inside Chinese text: a tag between CJK runs is never cut, and the runs around it still split.
+        const std::string mixed = passage.substr(0, 3 * 190) + direction + passage.substr(3 * 190);
+        whole = 0;
+        shown.clear();
+        const auto mixed_chunks = tag_aware(mixed, 200);
+        for (const auto & c : mixed_chunks) {
+            whole += c.find(direction) != std::string::npos;
+            shown += "[" + c + "]";
+            require(c.find(direction) != std::string::npos || (c.find('[') == std::string::npos &&
+                                                                c.find(']') == std::string::npos),
+                    "tag_aware never cuts a tag in Chinese text: " + c);
+            size_t codepoints = 0;
+            for (const char ch : c) codepoints += (static_cast<unsigned char>(ch) & 0xC0U) != 0x80U;
+            require(codepoints <= 200, "tag_aware CJK chunk within the budget: " + c);
+        }
+        require(mixed_chunks.size() >= 3 && whole == 1, "tag_aware CJK text with a tag: " + shown);
+    }
+
+    // Tag-aware mode: a paired tag such as <whisper>...</whisper> and the words it wraps are one unit, as in
+    // fish-speech's Drama 3 chunker, so no chunk opens the tag and leaves the next one to close it.
+    expect("I'm fine. Really. <whisper>Go on without me. Leave now.</whisper> Goodbye.", 60,
+           {"I'm fine. Really.", "<whisper>Go on without me. Leave now.</whisper> Goodbye."});
+    // Over the budget, the words inside are chunked by the same rules with the budget less the tags, and each
+    // piece is wrapped in the tags again.
+    expect("<whisper>One two three. Four five six. Seven eight nine.</whisper> Done.", 40,
+           {"<whisper>One two three.</whisper>", "<whisper>Four five six.</whisper>",
+            "<whisper>Seven eight nine.</whisper>", "Done."});
+    // A tag without its closing tag, a self-closing tag and a special token stay single units.
+    expect("<laugh> Ha. Then he went home.", 12, {"<laugh> Ha.", "Then he went", "home."});
+    expect("<|speaker:0|> Hi there. <pause/> Bye now.", 24, {"<|speaker:0|> Hi there.", "<pause/> Bye now."});
 
     // A single oversized word without any boundary still passes through whole
     // (pre-existing behavior: no hard character-level cut).

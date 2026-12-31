@@ -2,6 +2,7 @@
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
+#include "engine/framework/io/filesystem.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/text/chunking.h"
 #include "engine/models/chatterbox/components.h"
@@ -20,6 +21,7 @@ namespace engine::models::chatterbox {
 namespace {
 
 constexpr int64_t kDefaultTextChunkSize = 128;
+constexpr const char * kJapaneseDictionaryFile = "chatterbox-ja.dict";
 
 void release_tensor_storage(const ChatterboxAssets & assets) {
     if (assets.voice_encoder_weights != nullptr) {
@@ -150,6 +152,25 @@ ChatterboxPromptPrepConfig make_prompt_prep_config(const runtime::SessionOptions
     return config;
 }
 
+// The Japanese dictionary is optional: a package may carry it, or the operator may
+// install it next to the model file (the GGUF packages published so far do not
+// embed it).
+ChatterboxMultilingualTextResources multilingual_text_resources(const ChatterboxAssets & assets) {
+    ChatterboxMultilingualTextResources resources;
+    if (const auto * cangjie = assets.resources.find_file("cangjie_mapping")) {
+        resources.cangjie_mapping = *cangjie;
+    }
+    if (const auto * dictionary = assets.resources.find_file("japanese_dictionary")) {
+        resources.japanese_dictionary = *dictionary;
+    } else {
+        const auto beside_model = assets.resources.model_directory() / kJapaneseDictionaryFile;
+        if (engine::io::is_existing_file(beside_model)) {
+            resources.japanese_dictionary = beside_model;
+        }
+    }
+    return resources;
+}
+
 std::unique_ptr<ChatterboxTTSComponent> make_chatterbox_component_for_language(
     const ChatterboxAssets & assets,
     const runtime::SessionOptions & options,
@@ -170,23 +191,22 @@ std::unique_ptr<ChatterboxTTSComponent> make_chatterbox_component_for_language(
         execution_context,
         t3_weight_storage_type,
         false);
-    auto tokenizer = load_chatterbox_english_tokenizer(
-        use_multilingual
-            ? assets.resources.require_file("multilingual_tokenizer")
-            : assets.resources.require_file("english_tokenizer"));
+    auto tokenizer = use_multilingual
+        ? load_chatterbox_multilingual_tokenizer(
+              assets.resources.require_file("multilingual_tokenizer"),
+              multilingual_text_resources(assets))
+        : load_chatterbox_english_tokenizer(assets.resources.require_file("english_tokenizer"));
     auto voice_encoder = VoiceEncoderComponent::load_from_source(*assets.voice_encoder_weights, options.backend);
-    auto s3_tokenizer = S3TokenizerComponent::load_from_source(
-        *assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    modules::S3TokenizerConfig tokenizer_config;
+    tokenizer_config.weight_storage_type = component_weight_storage_type;
+    modules::S3TokenizerRuntime s3_tokenizer(execution_context, *assets.s3gen_weights, tokenizer_config);
     engine::codecs::s3gen::S3GenConfig s3gen_config;
     auto s3gen = std::make_unique<engine::codecs::s3gen::S3GenRuntime>(
         assets.s3gen_weights, execution_context, s3gen_config,
         engine::codecs::s3gen::S3GenRuntimeOptions{component_weight_storage_type});
-    auto campplus_encoder = CAMPPlusEncoderComponent::load_from_source(
-        assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    auto campplus_encoder = std::make_unique<modules::CampplusEncoderRuntime>(
+        *assets.s3gen_weights, execution_context, modules::CampplusEncoderConfig{},
+        modules::CampplusEncoderOptions{component_weight_storage_type});
     release_tensor_storage(assets);
     return std::make_unique<ChatterboxTTSComponent>(
         std::move(t3_weights),
@@ -206,18 +226,16 @@ std::unique_ptr<ChatterboxVCComponent> make_chatterbox_vc_component(
     const engine::core::ExecutionContext & execution_context,
     engine::assets::TensorStorageType component_weight_storage_type,
     bool mem_saver) {
-    auto s3_tokenizer = S3TokenizerComponent::load_from_source(
-        *assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    modules::S3TokenizerConfig tokenizer_config;
+    tokenizer_config.weight_storage_type = component_weight_storage_type;
+    modules::S3TokenizerRuntime s3_tokenizer(execution_context, *assets.s3gen_weights, tokenizer_config);
     engine::codecs::s3gen::S3GenConfig s3gen_config;
     auto s3gen = std::make_unique<engine::codecs::s3gen::S3GenRuntime>(
         assets.s3gen_weights, execution_context, s3gen_config,
         engine::codecs::s3gen::S3GenRuntimeOptions{component_weight_storage_type});
-    auto campplus_encoder = CAMPPlusEncoderComponent::load_from_source(
-        assets.s3gen_weights,
-        execution_context,
-        component_weight_storage_type);
+    auto campplus_encoder = std::make_unique<modules::CampplusEncoderRuntime>(
+        *assets.s3gen_weights, execution_context, modules::CampplusEncoderConfig{},
+        modules::CampplusEncoderOptions{component_weight_storage_type});
     release_tensor_storage(assets);
     return std::make_unique<ChatterboxVCComponent>(
         std::move(s3_tokenizer),

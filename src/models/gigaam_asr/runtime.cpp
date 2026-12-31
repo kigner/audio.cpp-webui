@@ -50,15 +50,19 @@ struct Graph {
         ggml_set_output(value.tensor);
         ggml_build_forward_expand(graph, value.tensor);
     }
-    void allocate() {
-        if (execution.backend_type() == core::BackendType::Cuda) {
-            runtime::optimize_graph(*graph, runtime::GraphOptimizationBackend::Gpu);
-        } else if (execution.backend_type() == core::BackendType::Cpu) {
+    static std::optional<runtime::GraphOptimizationOptions> optimization(const core::ExecutionContext & execution) {
+        if (execution.backend_type() == core::BackendType::Cuda)
+            return runtime::graph_optimization_options_for_backend(runtime::GraphOptimizationBackend::Gpu);
+        if (execution.backend_type() == core::BackendType::Cpu) {
             auto options = runtime::graph_optimization_options_for_backend(runtime::GraphOptimizationBackend::Cpu);
             // Keep views in the allocation graph so their buffer lifetimes remain visible.
             options.elide_metadata_only_ops = false;
-            runtime::optimize_graph(*graph, options);
+            return options;
         }
+        return std::nullopt;
+    }
+    void allocate() {
+        if (auto options = optimization(execution)) runtime::optimize_graph(*graph, *options);
         core::validate_backend_graph_supported(execution.backend(), graph, "GigaAM");
         if (!ggml_gallocr_alloc_graph(allocator, graph)) {
             throw std::runtime_error("GigaAM graph buffer allocation failed");
@@ -83,10 +87,12 @@ struct GigaAMRuntime::Impl {
     core::ExecutionContext & execution;
     struct EncoderGraph {
         std::unique_ptr<Graph> graph;
-        TensorValue features, positions, valid, language, encoded;
+        std::unique_ptr<modules::ConformerEncoderRuntime> conformer;
+        TensorValue features, positions, encoded;
+        std::vector<ZapformerInputs> inputs;
         int64_t steps = 0;
     };
-    runtime::CacheSlots<int64_t, std::unique_ptr<EncoderGraph>> encoders{2};
+    runtime::CacheSlots<std::vector<int64_t>, std::unique_ptr<EncoderGraph>> encoders{2};
     std::unique_ptr<Graph> predictor, joint;
     TensorValue label, has_label, hidden, cell, next_hidden, next_cell, prediction;
     TensorValue joint_frame, joint_prediction, next_label;
@@ -98,92 +104,135 @@ struct GigaAMRuntime::Impl {
         }
     }
 
-    EncoderGraph & build_encoder(int64_t frames) {
-        if (auto * cached = encoders.find(frames)) {
+    EncoderGraph & build_encoder(const std::vector<int64_t> & lengths) {
+        const auto frames = lengths.at(0);
+        if (auto * cached = encoders.find(lengths)) {
             return **cached;
         }
         // Evict before allocation so a shape change never holds three graph buffers.
         encoders.set_capacity(1);
         encoders.set_capacity(2);
         auto state = std::make_unique<EncoderGraph>();
-        auto & encoder = state->graph;
         auto & features = state->features;
         auto & positions = state->positions;
         auto & encoded = state->encoded;
         size_t layers = weights.encoder.layers.size();
         for (const auto & stack : weights.zapformer.stacks) layers += stack.layers.size();
-        encoder = std::make_unique<Graph>(execution, 512 + 256 * layers, "gigaam_asr.encoder");
-        auto ctx = encoder->build_context();
-        const int64_t mel_bins = assets.zapformer ? assets.zapformer_encoder.features : assets.encoder.features;
+        if (assets.zapformer) {
+            state->graph = std::make_unique<Graph>(execution, lengths.size() * (512 + 256 * layers), "gigaam_asr.encoder");
+            return build_zapformer(lengths, std::move(state));
+        }
+        const size_t nodes = 512 + 256 * layers;
+        state->conformer = std::make_unique<modules::ConformerEncoderRuntime>(execution, core::PreparedGraphConfig{
+            "gigaam_asr.encoder", ggml_graph_overhead_custom(nodes, false) + nodes * ggml_tensor_overhead(), nodes});
+        auto & encoder = *state->conformer;
+        auto & ctx = encoder.context();
+        const int64_t mel_bins = assets.encoder.features;
         features = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, mel_bins, frames}));
         ggml_set_input(features.tensor);
-        if (assets.zapformer) {
-            return build_zapformer(frames, std::move(state));
-        }
         const int64_t steps = (frames + 3) / 4;
         state->steps = steps;
         positions = core::make_tensor(ctx, GGML_TYPE_I32, TensorShape::from_dims({steps}));
         ggml_set_input(positions.tensor);
         ggml_set_output(positions.tensor);
         auto config = assets.encoder;
-        auto x = build_conformer_encoder(ctx, features, positions, config, weights.encoder);
+        const auto width = config.hidden_size / config.heads;
+        if ((width == 32 || width == 48) && execution.backend_type() != core::BackendType::Cpu &&
+            config.attention == modules::ScaledDotProductAttentionLowering::Flash)
+            config.padded_head_dim = 64;
+        auto x = modules::ConformerEncoderModule::build(ctx, features, positions, config, weights.encoder);
         if (assets.rnnt) {
             encoded = modules::LinearModule({config.hidden_size, head.joint_hidden, true})
                 .build(ctx, x, weights.joint_encoder);
+        } else if (assets.vad) {
+            x = modules::LinearModule({config.hidden_size, 1, true}).build(ctx, x, weights.ctc);
+            encoded = core::reshape_tensor(ctx, x, TensorShape::from_dims({steps}));
         } else {
             x = modules::LinearModule({config.hidden_size, head.classes, true}).build(ctx, x, weights.ctc);
             x = core::reshape_tensor(ctx, x, TensorShape::from_dims({steps, head.classes}));
             encoded = core::wrap_tensor(ggml_argmax(ctx.ggml, x.tensor), TensorShape::from_dims({steps}), GGML_TYPE_I32);
         }
-        encoder->output(encoded);
-        encoder->allocate();
+        encoder.prepare(encoded, Graph::optimization(execution));
         std::vector<int32_t> pos(static_cast<size_t>(steps));
         std::iota(pos.begin(), pos.end(), 0);
         core::write_tensor_i32(positions, pos);
         auto & result = *state;
-        encoders.put(frames, std::move(state));
+        encoders.put(lengths, std::move(state));
         return result;
     }
 
-    EncoderGraph & build_zapformer(int64_t frames, std::unique_ptr<EncoderGraph> state) {
+    EncoderGraph & build_zapformer(const std::vector<int64_t> & lengths, std::unique_ptr<EncoderGraph> state) {
         auto & encoder = state->graph;
         auto ctx = encoder->build_context();
         const auto & config = assets.zapformer_encoder;
-        const int64_t steps = zapformer_encoder_frames(frames);
-        const int64_t padded = zapformer_padded_frames(config, frames);
-        state->steps = steps;
-        ZapformerInputs inputs;
-        inputs.features = state->features;
-        inputs.positions = core::make_tensor(ctx, GGML_TYPE_I32, TensorShape::from_dims({padded}));
-        inputs.valid = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, padded, 1}));
-        for (auto t : {inputs.positions, inputs.valid}) {
-            ggml_set_input(t.tensor);
-            // Written once per graph shape; keep them out of the allocator's reuse.
-            ggml_set_output(t.tensor);
+        for (auto frames : lengths) {
+            const int64_t padded = zapformer_padded_frames(config, frames);
+            auto & inputs = state->inputs.emplace_back();
+            inputs.features = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, config.features, frames}));
+            ggml_set_input(inputs.features.tensor);
+            inputs.positions = core::make_tensor(ctx, GGML_TYPE_I32, TensorShape::from_dims({padded}));
+            inputs.valid = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({1, padded, 1}));
+            for (auto t : {inputs.positions, inputs.valid}) {
+                ggml_set_input(t.tensor);
+                ggml_set_output(t.tensor);  // Preserve constant inputs across repeated executions.
+            }
+            if (config.language_dim > 0) {
+                inputs.language = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({config.language_dim}));
+                ggml_set_input(inputs.language.tensor);
+            }
         }
-        state->positions = inputs.positions;
-        state->valid = inputs.valid;
-        if (config.language_dim > 0) {
-            inputs.language = core::make_tensor(ctx, GGML_TYPE_F32, TensorShape::from_dims({config.language_dim}));
-            ggml_set_input(inputs.language.tensor);
-            state->language = inputs.language;
-        }
-        auto x = build_zapformer_encoder(ctx, inputs, frames, config, weights.zapformer);
+        auto x = build_zapformer_encoder(ctx, state->inputs, config, weights.zapformer);
         state->encoded = modules::LinearModule({config.embed_dim, head.joint_hidden, true})
             .build(ctx, x, weights.joint_encoder);
         encoder->output(state->encoded);
         encoder->allocate();
-        std::vector<int32_t> pos(static_cast<size_t>(padded));
-        std::iota(pos.begin(), pos.end(), 0);
-        core::write_tensor_i32(state->positions, pos);
-        if (state->valid.tensor->buffer != nullptr) {  // unused, hence unallocated, without the even padding
-            std::vector<float> valid(static_cast<size_t>(padded), 0.0f);
-            std::fill(valid.begin(), valid.begin() + steps, 1.0f);
-            core::write_tensor_f32(state->valid, valid);
+        for (const auto & inputs : state->inputs) {
+            const auto padded = inputs.valid.shape.at(1);
+            std::vector<int32_t> pos(static_cast<size_t>(padded));
+            std::iota(pos.begin(), pos.end(), 0);
+            core::write_tensor_i32(inputs.positions, pos);
+            if (inputs.valid.tensor->buffer != nullptr) {
+                std::vector<float> valid(static_cast<size_t>(padded), 0.0f);
+                std::fill_n(valid.begin(), zapformer_encoder_frames(inputs.features.shape.at(2)), 1.0f);
+                core::write_tensor_f32(inputs.valid, valid);
+            }
         }
         auto & result = *state;
-        encoders.put(frames, std::move(state));
+        encoders.put(lengths, std::move(state));
         return result;
+    }
+
+    std::vector<GigaAMDecodedTokens> infer_batch(const std::vector<GigaAMBatchRow> & rows) {
+        if (!assets.zapformer || rows.empty() || rows.size() > 8) {
+            throw std::runtime_error("GigaAM batching requires 1 to 8 Zapformer inputs");
+        }
+        const auto start = std::chrono::steady_clock::now();
+        std::vector<int64_t> lengths;
+        for (const auto & row : rows) lengths.push_back(row.features.shape.at(2));
+        auto & encoder = build_encoder(lengths);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto & inputs = encoder.inputs[i];
+            core::write_tensor_f32(inputs.features, rows[i].features.values);
+            if (inputs.language.tensor && inputs.language.tensor->buffer) {
+                core::write_tensor_f32(inputs.language, rows[i].language);
+            }
+        }
+        const auto encoder_start = std::chrono::steady_clock::now();
+        encoder.graph->compute();
+        const double encoder_ms = debug::elapsed_ms(encoder_start);
+        const auto projected = core::read_tensor_f32(encoder.encoded.tensor);
+        std::vector<GigaAMDecodedTokens> results(rows.size());
+        int64_t offset = 0;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            auto & result = results[i];
+            result.encoder_frames = zapformer_encoder_frames(lengths[i]);
+            result.encoder_ms = encoder_ms;
+            reset_decoder();
+            decode_frames(projected.data() + offset, result.encoder_frames, 0, rows[i].timestamps, result);
+            offset += zapformer_padded_frames(assets.zapformer_encoder, lengths[i]) * head.joint_hidden;
+            result.inference_ms = debug::elapsed_ms(start);
+        }
+        return results;
     }
 
     void build_decoder() {
@@ -344,14 +393,12 @@ struct GigaAMRuntime::Impl {
     GigaAMDecodedTokens infer(const audio::AudioTensor & mel, bool timestamps, const std::vector<float> & language) {
         const auto started = std::chrono::steady_clock::now();
         const int64_t frames = mel.shape.at(2);
-        auto & encoder = build_encoder(frames);
+        if (assets.zapformer) return std::move(infer_batch({{mel, timestamps, language}}).front());
+        auto & encoder = build_encoder({frames});
         const auto & encoded = encoder.encoded;
         core::write_tensor_f32(encoder.features, mel.values);
-        if (encoder.language.tensor != nullptr && encoder.language.tensor->buffer != nullptr) {
-            core::write_tensor_f32(encoder.language, language);
-        }
         const auto encoder_start = std::chrono::steady_clock::now();
-        encoder.graph->compute();
+        encoder.conformer->compute();
         const int32_t blank = static_cast<int32_t>(head.classes - 1);
         GigaAMDecodedTokens result;
         result.encoder_ms = debug::elapsed_ms(encoder_start);
@@ -365,7 +412,6 @@ struct GigaAMRuntime::Impl {
             }
         } else {
             const auto projected = core::read_tensor_f32(encoded.tensor);
-            // Zapformer output keeps its even padding past encoder.steps.
             reset_decoder();
             decode_frames(projected.data(), encoder.steps, 0, timestamps, result);
         }
@@ -384,6 +430,20 @@ GigaAMRuntime::~GigaAMRuntime() = default;
 GigaAMDecodedTokens GigaAMRuntime::transcribe(const audio::AudioTensor & features, bool timestamps,
     const std::vector<float> & language) {
     return impl_->infer(features, timestamps, language);
+}
+
+std::vector<GigaAMDecodedTokens> GigaAMRuntime::transcribe_batch(const std::vector<GigaAMBatchRow> & rows) {
+    return impl_->infer_batch(rows);
+}
+
+std::vector<float> GigaAMRuntime::speech_logits(const audio::AudioTensor & features) {
+    if (!impl_->assets.vad) {
+        throw std::runtime_error("GigaAM speech_logits needs a VAD checkpoint");
+    }
+    auto & encoder = impl_->build_encoder({features.shape.at(2)});
+    core::write_tensor_f32(encoder.features, features.values);
+    encoder.conformer->compute();
+    return core::read_tensor_f32(encoder.encoded.tensor);
 }
 
 void GigaAMRuntime::stream_begin(const ZapformerStreamConfig & config, const std::vector<float> & language) {

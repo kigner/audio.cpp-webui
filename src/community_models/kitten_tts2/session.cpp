@@ -199,12 +199,12 @@ public:
         }
         const auto & voice = *selected;
         const auto parsed_seed = runtime::parse_i64_option(request.options, {"seed"});
-        if (parsed_seed && *parsed_seed < 0) throw std::runtime_error("Kitten seed must be non-negative");
-        if (!request.option_arrays.empty()) throw std::runtime_error("Kitten TTS 2 does not accept list-valued options");
+        if (parsed_seed && *parsed_seed < 0) throw runtime::InvalidRequestError("Kitten seed must be non-negative");
+        if (!request.option_arrays.empty()) throw runtime::InvalidRequestError("Kitten TTS 2 does not accept list-valued options");
         const uint64_t seed = static_cast<uint64_t>(parsed_seed
             .value_or(static_cast<int64_t>(runtime::random_u64_seed() & 0x7fffffff)));
         auto size = text::parse_text_chunk_size_override(request.options).value_or(380);
-        if (size < 32 || size > 1000) throw std::runtime_error("Kitten text_chunk_size must be between 32 and 1000");
+        if (size < 32 || size > 1000) throw runtime::InvalidRequestError("Kitten text_chunk_size must be between 32 and 1000");
         auto mode = text::parse_text_chunk_mode_override(request.options).value_or(text::TextChunkMode::TagAware);
         const auto chunks = runtime::chunk_text_request(request, size, mode);
         runtime::AudioBuffer audio{24000, 1, {}};
@@ -258,10 +258,12 @@ private:
         if (!speaker_) {
             auto source = assets_->resources.open_tensor_source("s3gen");
             auto speaker = std::make_unique<SpeakerEncoder>(*assets_->resources.open_tensor_source("speaker"), *assets_->lm, execution_context());
-            auto tokenizer = std::make_unique<models::chatterbox::S3TokenizerComponent>(
-                models::chatterbox::S3TokenizerComponent::load_from_source(*source, execution_context(), assets::TensorStorageType::F32));
-            auto camp = std::make_unique<models::chatterbox::CAMPPlusEncoderComponent>(
-                models::chatterbox::CAMPPlusEncoderComponent::load_from_source(source, execution_context(), assets::TensorStorageType::F32));
+            modules::S3TokenizerConfig tokenizer_config;
+            tokenizer_config.weight_storage_type = assets::TensorStorageType::F32;
+            auto tokenizer = std::make_unique<modules::S3TokenizerRuntime>(execution_context(), *source, tokenizer_config);
+            auto camp = std::make_unique<modules::CampplusEncoderRuntime>(
+                *source, execution_context(), modules::CampplusEncoderConfig{},
+                modules::CampplusEncoderOptions{assets::TensorStorageType::F32});
             speaker_ = std::move(speaker);
             tokenizer_ = std::move(tokenizer);
             camp_ = std::move(camp);
@@ -277,7 +279,7 @@ private:
         voice->transcript = transcript;
         const auto identity = speaker_->embed(wav16.samples);
         voice->speaker = speaker_->project(identity);
-        voice->reference_codes = tokenizer_->tokenize(wav16, std::nullopt).tokens;
+        voice->reference_codes = tokenizer_->tokenize(wav16).tokens;
         runtime::AudioBuffer wav24{24000,1,resample(24000)};
         auto conditioning = prepare_decoder_reference(std::move(wav24), *tokenizer_, *camp_);
         voice->prompt_tokens.assign(conditioning.prompt_tokens.begin(), conditioning.prompt_tokens.end());
@@ -345,13 +347,11 @@ private:
             layer.mlp.gate_proj = {load_projection(*store_,source,p+".mlp.gate_proj.weight",type,intermediate,hidden),std::nullopt};
             layer.mlp.up_proj = {load_projection(*store_,source,p+".mlp.up_proj.weight",type,intermediate,hidden),std::nullopt};
             const auto down_name = p + ".mlp.down_proj.weight";
-            // The folded model's large SwiGLU activations can overflow CUDA's
-            // Q4 activation-sum intermediates. Keep only these down projections
-            // in BF16 on CUDA; their ternary values remain exact. CPU retains Q4.
-            const bool q4_down = type == assets::TensorStorageType::Q4_0 ||
-                (type == assets::TensorStorageType::Native &&
-                 assets::tensor_storage_type_for_dtype(source.require_metadata(down_name).dtype) == assets::TensorStorageType::Q4_0);
-            const auto down_type = q4_down && execution_context().backend_type() == core::BackendType::Cuda
+            // CUDA and HIP share a Q4_0 kernel whose FP16 block sums can overflow
+            // on Kitten's large SwiGLU activations. BF16 preserves the ternary weights exactly.
+            const bool q4_down = assets::resolve_tensor_storage_type(source, down_name, type)
+                == assets::TensorStorageType::Q4_0;
+            const auto down_type = q4_down && core::uses_ggml_cuda_or_hip_backend(execution_context().backend_type())
                 ? assets::TensorStorageType::BF16 : type;
             layer.mlp.down_proj = {load_projection(*store_,source,down_name,down_type,hidden,intermediate),std::nullopt};
             weights.stack.layers.push_back(std::move(layer));
@@ -378,6 +378,10 @@ private:
         stack.num_attention_heads=heads; stack.num_key_value_heads=kv_heads; stack.head_dim=dim;
         stack.rms_norm_eps=json::require_f32(c,"rms_norm_eps"); stack.rope_theta=json::require_f32(c,"rope_theta");
         stack.use_qk_norm=true;
+        // F32 accumulation alone does not prevent narrowing the down projection input.
+        stack.runtime.mlp.vulkan_q4_0_down_f32_input = true;
+        // Raise Vulkan Flash Attention FP16 numerator headroom on long causal contexts.
+        stack.runtime.attention.vulkan_kq_max_offset = true;
         stack.runtime.attention.prefill_mode=modules::DecoderAttentionMode::FlashGrouped;
         stack.runtime.attention.static_mode=modules::DecoderAttentionMode::FlashGrouped;
         stack.runtime.static_cache.update_mode=modules::DecoderStaticCacheUpdateMode::DirectSetRows;
@@ -507,8 +511,8 @@ private:
     std::unordered_map<std::string,Voice> voices_;
     std::unique_ptr<WaveformDecoder> waveform_;
     std::unique_ptr<SpeakerEncoder> speaker_;
-    std::unique_ptr<models::chatterbox::S3TokenizerComponent> tokenizer_;
-    std::unique_ptr<models::chatterbox::CAMPPlusEncoderComponent> camp_;
+    std::unique_ptr<modules::S3TokenizerRuntime> tokenizer_;
+    std::unique_ptr<modules::CampplusEncoderRuntime> camp_;
     std::unique_ptr<Voice> clone_;
     runtime::AudioBuffer reference_cache_;
     std::unique_ptr<core::BackendWeightStore> store_;

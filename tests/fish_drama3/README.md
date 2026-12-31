@@ -21,6 +21,36 @@ Run the whole group sequentially and preserve the baseline. Check repeat hashes,
 noise and transcript quality, baseline parity, peak VRAM, and end-to-end RTF.
 Exclude only the standard sequence's warmup when averaging warm RTF.
 
+## Tower adapter switching
+
+The CPU test uses synthetic safetensors and an independently computed
+linear projection. It checks both loading modes, scaling, transpose,
+rank limits, failure before upload and reset on one GGML graph. Configure a build with `ENGINE_BUILD_TESTS=ON` and
+`fish_drama3` enabled.
+
+```sh
+cmake --build "$BUILD_DIR" --target fish_drama3_lora_test
+ctest --test-dir "$BUILD_DIR" -R '^fish_drama3_lora_test$' --output-on-failure
+```
+
+For an end-to-end check, start the streaming server with model ID `drama-3`
+and [install two compatible adapters](../../docs/models/fish_drama3.md#switch-tower-adapters).
+Choose distinct, nonzero adapters that change the seeded sample. Set
+`ID_A` and `ID_B` to their descriptor hashes.
+
+```sh
+python tests/fish_drama3/server_smoke.py --base-url http://127.0.0.1:8035 \
+  --output-directory build/drama3-lora-smoke --lora-ids "$ID_A" "$ID_B"
+```
+
+The probe uses its own generated reference for the sequence
+base → A → B → A → base. It sends an empty `lora_id` for the base requests,
+checks that the three outputs differ and verifies both repeats exactly.
+It then activates a non-default adapter, omits `lora_id` on the next request
+and checks that the original default audio returns. To exercise a non-base
+default, set the model's `default_request_options.lora_id` to the value of
+`ID_A` and rerun the probe. Omit `--lora-ids` for ordinary server checks.
+
 ## Unit and HTTP Tests
 
 `fish_drama3_backbone_allocation_test` injects failures during persistent-buffer
@@ -124,6 +154,14 @@ and generated WAVs. Use separate output directories for builds being compared.
 Keep model, expert placement, context length, thread count, and other workloads
 consistent. The documented comparison used Q4_K experts with a Q8_0 backbone,
 zero CPU expert layers, context length 2048, eight threads, and concurrency one.
+
+To measure the overhead of switching support, run the benchmark on the
+same GGUF with no LoRA options, then with `fish_drama3.lora_root` set.
+Run again with `--lora-id "$ID_A"` to measure a warm adapter. The benchmark
+uses the base model for reference preparation in all three runs. In switching
+mode, warmup and measured streams use the base model unless you pass
+`--lora-id`, even when the server has a default request adapter. These
+timings exclude switching between different IDs.
 
 ## Prompt Cache HTTP Probe
 

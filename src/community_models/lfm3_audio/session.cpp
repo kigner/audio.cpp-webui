@@ -1,4 +1,5 @@
 #include "engine/community_models/lfm3_audio/session.h"
+#include "engine/framework/text/codepoints.h"
 
 #include "engine/community_models/lfm2_audio/tokenizer.h"
 #include "engine/community_models/lfm3_audio/generator.h"
@@ -20,7 +21,6 @@
 #include "engine/framework/runtime/registry.h"
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/text/chunking.h"
-#include "engine/framework/text/utf8.h"
 
 #include <algorithm>
 #include <chrono>
@@ -197,28 +197,10 @@ uint64_t parse_seed(const runtime::TaskRequest & request) {
     return runtime::parse_u64_option(request.options, {"seed"}).value_or(runtime::random_u64_seed());
 }
 
-bool is_ascii_alnum(char32_t value) {
-    return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
-}
-
 // Chinese and Japanese put no spaces between words: CJK ideographs, kana, CJK punctuation and full-width forms.
 bool is_unspaced(char32_t value) {
-    return (value >= 0x2E80 && value <= 0x9FFF) || (value >= 0xF900 && value <= 0xFAFF) || (value >= 0xFF00 && value <= 0xFFEF) ||
+    return (value >= 0x2E80 && value <= 0x9FFF) || text::cjk_compatibility_ideographs_block.contains(value) || text::halfwidth_and_fullwidth_forms_block.contains(value) ||
            (value >= 0x20000 && value <= 0x3FFFF);
-}
-
-// The code point whose UTF-8 sequence starts at text[at]; a stray or cut-off byte reads as itself.
-char32_t code_point_at(const std::string & text, size_t at) {
-    const auto lead = static_cast<unsigned char>(text[at]);
-    const size_t width = lead < 0xC0 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
-    if (width == 1 || at + width > text.size()) {
-        return lead;
-    }
-    char32_t value = lead & (0x7Fu >> width);
-    for (size_t i = 1; i < width; ++i) {
-        value = (value << 6) | (static_cast<unsigned char>(text[at + i]) & 0x3Fu);
-    }
-    return value;
 }
 
 std::vector<runtime::TimeSpan> plan_fixed_chunks(int64_t samples, int64_t chunk_samples) {
@@ -405,13 +387,9 @@ void append_lfm3_chunk_text(std::string & text, std::string chunk) {
     }
 
     if (!text.empty()) {
-        size_t last = text.size() - 1;
-        while (last > 0 && engine::text::is_utf8_continuation(static_cast<unsigned char>(text[last]))) {
-            --last;
-        }
-        const char32_t before = code_point_at(text, last);
-        const char32_t after = code_point_at(chunk, 0);
-        if ((after >= 0x80 || is_ascii_alnum(after)) && !is_unspaced(before) && !is_unspaced(after)) {
+        const auto before = text::last_codepoint(text);
+        const auto after = text::first_codepoint(chunk);
+        if ((after >= 0x80 || text::is_ascii_alnum(after)) && !is_unspaced(before) && !is_unspaced(after)) {
             text.push_back(' ');
         }
     }

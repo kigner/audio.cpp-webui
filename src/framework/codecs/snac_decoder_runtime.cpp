@@ -313,7 +313,8 @@ struct SnacDecoderRuntime::Impl {
       if (context == nullptr) {
         throw std::runtime_error("failed to create SNAC decoder graph context");
       }
-      core::ModuleBuildContext build{context.get(), config.trace_name.c_str()};
+      core::ModuleBuildContext build{context.get(), config.trace_name.c_str(),
+                                     execution.backend_type()};
       latent = ggml_new_tensor_3d(context.get(), GGML_TYPE_F32, frames,
                                   config.latent_dim, 1);
       auto hidden = core::wrap_tensor(
@@ -444,10 +445,13 @@ struct SnacDecoderRuntime::Impl {
                               noise.size() * sizeof(float));
     }
     const auto started = Clock::now();
-    core::compute_backend_graph(execution.backend(), graph->graph);
+    const ggml_status status = core::compute_backend_graph(execution.backend(), graph->graph);
     ggml_backend_synchronize(execution.backend());
     debug::timing_log_scalar(config.trace_name + ".decode_ms",
                              debug::elapsed_ms(started, Clock::now()));
+    if (status != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("SNAC decoder graph compute failed");
+    }
 
     runtime::AudioBuffer audio;
     audio.sample_rate = config.sample_rate;

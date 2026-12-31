@@ -3,6 +3,7 @@
 #include "engine/framework/core/attention_fallback.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/text/chunking.h"
 
@@ -107,7 +108,7 @@ HiggsGenerationOptions generation_options_from_request(
     options.repetition_penalty = 1.1F;
     if (const auto value = runtime::parse_int_option(request.options, {"max_tokens"})) {
         if (*value < 0) {
-            throw std::runtime_error("Higgs TTS max_tokens must be non-negative");
+            throw runtime::InvalidRequestError("Higgs TTS max_tokens must be non-negative");
         }
         if (*value > 0) {
             options.max_tokens = *value;
@@ -115,6 +116,9 @@ HiggsGenerationOptions generation_options_from_request(
     }
     if (const auto value = runtime::find_option(request.options, {"allow_incomplete_generation"})) {
         options.allow_incomplete_generation = runtime::parse_bool_option(*value, "allow_incomplete_generation");
+    }
+    if (const auto value = runtime::find_option(request.options, {"retry_on_token_limit"})) {
+        options.retry_on_token_limit = runtime::parse_bool_option(*value, "retry_on_token_limit");
     }
     if (const auto value = runtime::parse_float_option(request.options, {"temperature"})) {
         options.temperature = *value;
@@ -135,10 +139,10 @@ HiggsGenerationOptions generation_options_from_request(
         options.seed = *value;
     }
     if (options.max_tokens > config.text.max_position_embeddings) {
-        throw std::runtime_error("Higgs TTS max_tokens exceeds model max_position_embeddings");
+        throw runtime::InvalidRequestError("Higgs TTS max_tokens exceeds model max_position_embeddings");
     }
     if (!(options.repetition_penalty > 0.0F) || !std::isfinite(options.repetition_penalty)) {
-        throw std::runtime_error("Higgs TTS repetition_penalty must be finite and positive");
+        throw runtime::InvalidRequestError("Higgs TTS repetition_penalty must be finite and positive");
     }
     return options;
 }
@@ -208,8 +212,9 @@ HiggsTTSSession::HiggsTTSSession(
     const auto attention_preference = resolve_attention_preference(options);
     const auto reference_prefill_mode =
         runtime::find_option(options.options, {"higgs_audio_tts.reference_prefill_mode"}).value_or("auto");
-    if (reference_prefill_mode != "auto" && reference_prefill_mode != "exact") {
-        throw std::runtime_error("higgs_audio_tts.reference_prefill_mode must be auto or exact");
+    if (reference_prefill_mode != "auto" && reference_prefill_mode != "exact" &&
+        reference_prefill_mode != "full") {
+        throw std::runtime_error("higgs_audio_tts.reference_prefill_mode must be auto, exact, or full");
     }
     trace_attention_preference(attention_preference);
     ar_ = std::make_shared<HiggsQwen3ARRuntime>(
@@ -230,7 +235,8 @@ HiggsTTSSession::HiggsTTSSession(
         assets_,
         ar_,
         codec_,
-        ar_decode_graph_arena_bytes_);
+        ar_decode_graph_arena_bytes_,
+        reference_prefill_mode != "full");
 }
 
 std::string HiggsTTSSession::family() const {
@@ -276,7 +282,7 @@ runtime::TaskResult HiggsTTSSession::synthesize(const runtime::TaskRequest & req
     if (streaming) {
         const auto frames = runtime::parse_i64_option(request.options, {"stream_frames_per_event"}).value_or(32);
         if (frames <= 0) {
-            throw std::runtime_error("Higgs TTS stream_frames_per_event must be positive");
+            throw runtime::InvalidRequestError("Higgs TTS stream_frames_per_event must be positive");
         }
         stream_config.frames_per_chunk = static_cast<size_t>(frames);
         stream_config.frame_width = static_cast<size_t>(assets_->config.audio.num_codebooks);

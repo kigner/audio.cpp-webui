@@ -6,7 +6,7 @@
 #include "engine/framework/runtime/spec_backed_model.h"
 #include "engine/framework/sampling/torch_random.h"
 #include "engine/framework/text/chunking.h"
-#include "engine/framework/text/utf8.h"
+#include "engine/framework/text/markup_tags.h"
 #include "engine/framework/io/text.h"
 #include "engine/models/dots_tts/audio_features.h"
 #include "engine/framework/core/backend.h"
@@ -166,13 +166,6 @@ void append_projected(std::vector<float> & dst, const DotsProjectedSequence & pr
     dst.insert(dst.end(), values.begin(), values.end());
 }
 
-std::string lowercase_ascii(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    return value;
-}
-
 std::string trim_ascii(std::string_view value) {
     return engine::io::trim_ascii_whitespace(std::string(value));
 }
@@ -194,44 +187,6 @@ std::string html_unescape(std::string value) {
         }
     }
     return value;
-}
-
-std::string tag_name(std::string_view tag) {
-    size_t pos = 1;
-    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
-        ++pos;
-    }
-    if (pos < tag.size() && tag[pos] == '/') {
-        ++pos;
-    }
-    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
-        ++pos;
-    }
-    const size_t start = pos;
-    while (pos < tag.size()) {
-        const unsigned char ch = static_cast<unsigned char>(tag[pos]);
-        if (!std::isalnum(ch) && tag[pos] != '_' && tag[pos] != '-') {
-            break;
-        }
-        ++pos;
-    }
-    return lowercase_ascii(std::string(tag.substr(start, pos - start)));
-}
-
-bool closing_tag(std::string_view tag) {
-    size_t pos = 1;
-    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
-        ++pos;
-    }
-    return pos < tag.size() && tag[pos] == '/';
-}
-
-bool self_closing_tag(std::string_view tag) {
-    size_t pos = tag.size();
-    while (pos > 0 && std::isspace(static_cast<unsigned char>(tag[pos - 1]))) {
-        --pos;
-    }
-    return pos >= 2 && tag[pos - 2] == '/';
 }
 
 std::optional<std::string> sub_target(std::string_view tag) {
@@ -294,11 +249,11 @@ RenderedEditInstruction render_edit_instruction(const std::string & instruction)
             append_text(std::string_view(instruction).substr(cursor, static_cast<size_t>(match.position()) - cursor));
         }
         const std::string raw_tag = match.str();
-        const std::string tag = tag_name(raw_tag);
+        const std::string tag = engine::text::markup_tag_name(raw_tag);
         if (tag.empty()) {
             throw std::runtime_error("DotTTS edit instruction contains malformed tag");
         }
-        if (closing_tag(raw_tag)) {
+        if (engine::text::is_closing_markup_tag(raw_tag)) {
             if (stack.empty() || stack.back().tag != tag) {
                 throw std::runtime_error("DotTTS edit instruction contains mismatched closing tag: " + raw_tag);
             }
@@ -311,7 +266,7 @@ RenderedEditInstruction render_edit_instruction(const std::string & instruction)
         if (known_edit_empty_tag(tag)) {
             has_operation_tag = true;
             has_non_xvector_disable_tag = true;
-            if (!self_closing_tag(raw_tag)) {
+            if (!engine::text::is_self_closing_markup_tag(raw_tag)) {
                 throw std::runtime_error("DotTTS edit empty tag must be self-closing: " + raw_tag);
             }
             cursor = static_cast<size_t>(match.position() + match.length());
@@ -513,7 +468,7 @@ DotsSession::PromptConditioning DotsSession::prepare_prompt_conditioning(const D
             assets_->config.vocoder.sample_rate,
             assets_->config.patch_size * audio_vae_.hop_size(),
             request.reference.duration_seconds);
-        auto speaker = speaker_encoder_.embed_from_features(
+        auto speaker = speaker_encoder_->embed_from_features(
             prepared.speaker_fbank.values,
             prepared.speaker_fbank.frames,
             prepared.speaker_fbank.dims);
@@ -914,7 +869,7 @@ std::vector<DotsLatentMatrix> DotsSession::generate_edit_latent_patches(
                 16000,
                 resample_options);
         const auto fbank = compute_dots_speaker_fbank_16k(source_16k);
-        auto speaker = speaker_encoder_.embed_from_features(fbank.values, fbank.frames, fbank.dims);
+        auto speaker = speaker_encoder_->embed_from_features(fbank.values, fbank.frames, fbank.dims);
         for (float & value : speaker.embedding) {
             value *= request.generation.speaker_scale;
         }
@@ -1267,19 +1222,13 @@ runtime::AudioBuffer DotsSession::synthesize_streaming_segment(
 }
 
 void DotsSession::ensure_speaker_encoder_loaded() {
-    if (speaker_encoder_.weights() != nullptr) {
+    if (speaker_encoder_) {
         return;
     }
-    engine::modules::CampplusEncoderConfig speaker_config;
-    speaker_config.feat_dim = 80;
-    speaker_config.embedding_size = assets_->config.campplus_embedding_size;
-    speaker_config.tensor_prefix = "model";
-    speaker_config.weight_storage_type = speaker_encoder_weight_storage_type_;
-    speaker_config.stats_variance_floor = 1.0e-2F;
-    speaker_encoder_ = engine::modules::CampplusEncoderComponent::load_from_tensor_source(
-        assets_->speaker_encoder_weights,
-        options().backend,
-        std::move(speaker_config));
+    speaker_encoder_ = std::make_unique<engine::modules::CampplusEncoderRuntime>(
+        *assets_->speaker_encoder_weights, execution_context(),
+        engine::modules::CampplusEncoderConfig{80, assets_->config.campplus_embedding_size, engine::modules::CampplusSegmentMean::ValidFrames, 1.0e-2F},
+        engine::modules::CampplusEncoderOptions{speaker_encoder_weight_storage_type_, "model"});
 }
 
 void DotsSession::ensure_audio_vae_loaded() {
@@ -1331,7 +1280,7 @@ void DotsSession::release_conditioning_phase_components() {
     if (!mem_saver_) {
         return;
     }
-    speaker_encoder_ = engine::modules::CampplusEncoderComponent();
+    speaker_encoder_.reset();
     audio_vae_ = DotsAudioVAEComponent();
 }
 

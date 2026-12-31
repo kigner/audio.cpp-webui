@@ -1,5 +1,11 @@
 #include "engine/models/yue2/pipeline.h"
 
+#include "engine/framework/core/prepared_graph.h"
+#include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/modules/activation_modules.h"
+#include "engine/framework/modules/primitive_modules.h"
+#include "engine/framework/modules/structural_modules.h"
+#include "engine/framework/modules/weight_binding.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
 #include "engine/models/yue2/ar_runtime.h"
@@ -114,6 +120,95 @@ Yue2ARSamplingWindow semantic_window(const Yue2GenerationConfig & generation) {
     };
 }
 
+// U1 normalizes over the entire sequence. Only the following D256 decoder is tiled.
+class U1Upscaler {
+    struct Block {
+        int dilation;
+        modules::NormWeights norm;
+        modules::Conv1dWeights first, second;
+    };
+    core::ExecutionContext & execution_;
+    core::BackendWeightStore store_;
+    modules::Conv1dWeights input_conv_, up_, out_, skip_;
+    std::vector<Block> before_, after_;
+    std::unique_ptr<core::PreparedGraph> graph_;
+    core::TensorValue input_, output_;
+
+    void prepare(int64_t length) {
+        if (graph_ && input_.shape.dims[2] == length) return;
+        graph_.reset();
+        auto graph = std::make_unique<core::PreparedGraph>(execution_,
+            core::PreparedGraphConfig{"yue2.u1", 4 << 20, 2048});
+        auto & ctx = graph->build_context();
+        input_ = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, 64, length}));
+        ggml_set_input(input_.tensor);
+        const auto conv = [&](core::TensorValue x, const modules::Conv1dWeights & w, int dilation = 1) {
+            const auto & d = w.weight.shape.dims;
+            return modules::Conv1dModule({d[1], d[0], d[2], 1, int(d[2] / 2) * dilation, dilation}).build(ctx, x, w);
+        };
+        const auto stack = [&](core::TensorValue x, const std::vector<Block> & blocks) {
+            for (const auto & block : blocks) {
+                auto y = modules::GroupNormModule({384, 8, 1e-5f}).build(ctx, x, block.norm);
+                y = conv(modules::SiluModule().build(ctx, y), block.first, block.dilation);
+                y = conv(modules::SiluModule().build(ctx, y), block.second);
+                x = modules::AddModule().build(ctx, x, y);
+            }
+            return x;
+        };
+        const modules::Interpolate1dModule twice({2 * length});
+        auto x = stack(conv(input_, input_conv_), before_);
+        x = stack(conv(twice.build(ctx, x), up_), after_);
+        x = modules::AddModule().build(ctx, conv(x, out_), conv(twice.build(ctx, input_), skip_));
+        output_ = core::ensure_backend_addressable_layout(ctx,
+            modules::SliceModule({2, 8, 2 * length - 16}).build(ctx, x));
+        ggml_set_output(output_.tensor);
+        ggml_build_forward_expand(graph->graph(), output_.tensor);
+        graph->allocate();
+        graph_ = std::move(graph);
+    }
+
+public:
+    U1Upscaler(core::ExecutionContext & execution, const assets::TensorSource & source)
+        : execution_(execution), store_(execution.backend(), execution.backend_type(), "yue2.u1.weights", 1 << 20) {
+        const auto conv = [&](const std::string & name, int in, int out, int kernel) {
+            return modules::binding::conv1d_from_source(store_, source, "upscaler." + name,
+                assets::TensorStorageType::F32, out, in, kernel, true);
+        };
+        input_conv_ = conv("inp", 64, 384, 3);
+        up_ = conv("up.1", 384, 384, 5);
+        out_ = conv("out", 384, 128, 3);
+        skip_ = conv("skip", 64, 128, 1);
+        const auto load = [&](const std::string & prefix, std::initializer_list<int> dilations) {
+            std::vector<Block> blocks;
+            for (int dilation : dilations) {
+                const auto name = prefix + std::to_string(blocks.size());
+                blocks.push_back({dilation, modules::binding::norm_from_source(store_, source, "upscaler." + name + ".n", 384),
+                    conv(name + ".c1", 384, 384, 5), conv(name + ".c2", 384, 384, 1)});
+            }
+            return blocks;
+        };
+        before_ = load("a.", {1, 2, 4, 8, 1, 2});
+        after_ = load("b.", {1, 2, 4, 1});
+        store_.upload();
+    }
+
+    std::vector<float> run(const std::vector<float> & latents, int64_t frames) {
+        // Replicate four frames on both sides while transposing to channel-first.
+        const int64_t length = frames + 8;
+        prepare(length);
+        std::vector<float> padded(64 * length);
+        for (int64_t t = 0; t < length; ++t) {
+            const auto frame = std::clamp<int64_t>(t - 4, 0, frames - 1);
+            for (int c = 0; c < 64; ++c) padded[c * length + t] = latents[frame * 64 + c];
+        }
+        core::write_tensor_f32(input_, padded);
+        graph_->compute();
+        return core::read_tensor_f32(output_.tensor);
+    }
+
+    void release_graph() { graph_.reset(); }
+};
+
 }  // namespace
 
 class Yue2PipelineRuntime::Impl {
@@ -192,27 +287,39 @@ public:
         Yue2SemanticResult out;
         out.plan = std::move(plan);
         generate_plan_abc(request, out.plan);
-        const auto forced = semantic_tokens_from_codec(request.semantic_prefix);
-        if (!forced.empty() &&
-            static_cast<int64_t>(forced.size()) >= request.generation.semantic.max_tokens) {
+        const bool complete = !request.semantic_codes.empty();
+        const auto forced = semantic_tokens_from_codec(complete ? request.semantic_codes : request.semantic_prefix);
+        if (complete || (!forced.empty() &&
+            static_cast<int64_t>(forced.size()) >= request.generation.semantic.max_tokens)) {
             // The prefix already fills the window: nothing would be sampled, so
             // the AR prefill and its logits are skipped. stop_after=audio still
             // prefills the stream once, in the NAR stage, for its conditioning.
             out.tokens = forced;
-            out.truncated = true;
+            out.truncated = !complete;
             engine::debug::timing_log_scalar("yue2.semantic.tokens", out.tokens.size());
             engine::debug::timing_log_scalar("yue2.semantic.truncated", out.truncated);
             return out;
         }
         ensure_ar();
         const auto neg = negative_prefix(request, tokenizer, out.plan.abc_ids);
+        std::vector<int32_t> style_prefix;
+        if (request.lyrics_guidance_scale >= 0.0F &&
+            request.lyrics_guidance_scale != request_guidance_scale(request)) {
+            auto style_request = request;
+            style_request.lyrics.clear();
+            style_prefix = token_prefixes(style_request, tokenizer, out.plan.abc_ids);
+            if (style_request.cot != Yue2CotMode::Off && style_request.abc.empty()) {
+                style_prefix.push_back(kAbcEndToken);
+                style_prefix.push_back(kMusicStartToken);
+            }
+        }
         out.tokens = ar->generate_cfg(
             out.plan.prefix,
             neg,
             semantic_window(request.generation),
             request_guidance_scale(request),
             request.seed,
-            forced);
+            forced, style_prefix, request.lyrics_guidance_scale);
         out.truncated = static_cast<int64_t>(out.tokens.size()) >= request.generation.semantic.max_tokens;
         engine::debug::timing_log_scalar("yue2.semantic.tokens", out.tokens.size());
         engine::debug::timing_log_scalar("yue2.semantic.truncated", out.truncated);
@@ -246,7 +353,7 @@ public:
     runtime::AudioBuffer decode_audio(const std::vector<float> & latents, int64_t frames) {
         ensure_vae();
         const int64_t channels = assets->config.model.latent_dim;
-        if (frames <= 0 || static_cast<int64_t>(latents.size()) != frames * channels) {
+        if (frames <= 0 || (upscaler && channels != 64) || static_cast<int64_t>(latents.size()) != frames * channels) {
             throw std::runtime_error("Yue2 VAE latent shape mismatch");
         }
         const int64_t core_frames = vae_tile_frames > 0 ? vae_tile_frames : assets->config.vae.decode_core_frames;
@@ -257,7 +364,16 @@ public:
         }
         engine::debug::timing_log_scalar("yue2.vae_decode.latent_frames", frames);
 
+        const int factor = upscaler ? 2 : 1;
+        const auto wide = upscaler ? upscaler->run(latents, frames) : std::vector<float>{};
         auto make_planar_tile = [&](int64_t begin, int64_t end) {
+            if (upscaler) {
+                const int64_t width = factor * (end - begin);
+                std::vector<float> tile(128 * width);
+                for (int c = 0; c < 128; ++c)
+                    std::copy_n(wide.data() + factor * (c * frames + begin), width, tile.data() + c * width);
+                return tile;
+            }
             const int64_t tile_frames = end - begin;
             std::vector<float> planar(static_cast<size_t>(channels * tile_frames), 0.0F);
             for (int64_t t = 0; t < tile_frames; ++t) {
@@ -269,16 +385,16 @@ public:
             return planar;
         };
 
-        if (frames <= core_frames) {
+        if (frames <= core_frames + (upscaler ? 2 * halo_frames : 0)) {
             const auto decode_start = Clock::now();
-            auto audio = vae->decode(make_planar_tile(0, frames), 1, frames).front();
+            auto audio = vae->decode(make_planar_tile(0, frames), 1, factor * frames).front();
             engine::debug::timing_log_scalar("yue2.vae_decode.tiles", 1);
             engine::debug::timing_log_scalar("yue2.vae_decode.tile_decode_ms", engine::debug::elapsed_ms(decode_start));
             engine::debug::timing_log_scalar("yue2.vae_decode.output_frames", static_cast<int64_t>(audio.samples.size()) / audio.channels);
             return audio;
         }
 
-        const int64_t total_output_frames = frames * ratio - 64;
+        const int64_t total_output_frames = frames * ratio + assets->config.vae.decode_output_offset;
         if (total_output_frames <= 0) {
             throw std::runtime_error("Yue2 VAE output frame count is invalid");
         }
@@ -293,7 +409,7 @@ public:
             const int64_t left = std::max<int64_t>(0, start - halo_frames);
             const int64_t right = std::min(frames, end + halo_frames);
             const auto tile_decode_start = Clock::now();
-            auto tile_audio = vae->decode(make_planar_tile(left, right), 1, right - left).front();
+            auto tile_audio = vae->decode(make_planar_tile(left, right), 1, factor * (right - left)).front();
             tile_decode_ms += engine::debug::elapsed_ms(tile_decode_start);
             const int64_t out_start = start * ratio;
             const int64_t out_end = std::min(end * ratio, total_output_frames);
@@ -386,6 +502,7 @@ public:
         engine::debug::timing_log_scalar("yue2.vae_decode_ms", engine::debug::elapsed_ms(vae_start, Clock::now()));
         if (mem_saver && vae) {
             vae->release_runtime_graphs();
+            if (upscaler) upscaler->release_graph();
         }
         out.audio = std::move(audio);
         return out;
@@ -394,6 +511,7 @@ public:
     void release_runtime_graphs() {
         if (vae) {
             vae->release_runtime_graphs();
+            if (upscaler) upscaler->release_graph();
         }
         if (nar) {
             nar->release_runtime_graphs();
@@ -459,6 +577,18 @@ private:
         config.audio_channels = assets->config.vae.channels;
         config.encoder_latent_dim = assets->config.vae.encoder_latent_dim;
         config.decoder_latent_dim = assets->config.vae.latent_dim;
+        if (assets->config.vae.use_u1) {
+            if (vae_weight_type != assets::TensorStorageType::Native && vae_weight_type != assets::TensorStorageType::F32)
+                throw std::invalid_argument("YuE2 U1 + D256 requires yue2.vae_weight_type=native or f32");
+            config.decoder_latent_dim = 128;
+            config.decoder_input_kernel = 13;
+            config.decoder_input_stride = 2;
+            config.decoder_input_padding = 6;
+            upscaler = std::make_unique<U1Upscaler>(*execution, *assets->vae_weights);
+        }
+        config.decoder_pre_units = assets->config.vae.decoder_pre_units;
+        config.decoder_extra_units = assets->config.vae.decoder_extra_units;
+        config.decoder_output_padding = assets->config.vae.decoder_output_padding;
         config.encoder_prefix = "encoder";
         config.decoder_prefix = "decoder";
         codecs::OobleckAudioVaeRuntimeOptions options;
@@ -513,6 +643,7 @@ private:
     int64_t nar_overlap_frames = 0;
     bool nar_prefix_cache = false;
     bool compact_kv = false;
+    std::unique_ptr<U1Upscaler> upscaler;
     std::unique_ptr<codecs::OobleckAudioVaeRuntime> vae;
     std::unique_ptr<Yue2ARRuntime> ar;
     std::unique_ptr<Yue2NARRuntime> nar;

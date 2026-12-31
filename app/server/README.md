@@ -210,6 +210,9 @@ HTTPS listener; that is a separate frontend extension.
 
 ## Config
 
+`threads` defaults to `4`, matching the CLI, and applies to GGML and OpenMP.
+Set `--threads` or the JSON `threads` field to override it.
+
 For ready-to-edit configs with explained paths, voice-library setup, and complete
 requests, see [server examples](../../examples/server/README.md). They cover
 Qwen3-TTS, BreezeTTS, Kokoro, PocketTTS, YuE2, MiniMax Music3, and Parakeet ASR.
@@ -475,7 +478,8 @@ them. The server does not automatically prefix arbitrary keys or translate every
 CLI flag. A key accepted by one family may be rejected or unused by another.
 Use [model-specific docs](../../docs/usage.md#model-docs) and
 [`GET /v1/models?include_params=true`](api.md#get-v1models) for declared request
-controls. That endpoint does not list load/session options.
+controls. Add `include_session_params=true` for declared session options or
+`include_session_options=true` for configured values.
 
 For example, this is the options portion of a BreezeTTS model entry, not a full
 server config:
@@ -507,10 +511,34 @@ file. Starting the full UI without a config enables lazy loading automatically.
 | Config key | Default | What it controls | Startup override |
 |---|---:|---|---|
 | `lazy_load` | `false` | Defer model loading/session creation until the first request. Per-model `lazy` overrides it. | Set in config. |
+| `eager_load_thread` | `false` | Load each eager model on a temporary thread so libgomp can release its workers after loading. CPU only, without `--parallel-jobs`. Models still load sequentially. Lazy loads are unchanged. | `--eager-load-thread` |
 | `max_loaded_models` | `0` | Maximum resident models; `0` disables the limit, `1` keeps one model resident. | `--max-loaded-models <n>` |
 | `idle_unload_ms` | `0` | Unload resident models after the server has had no model load/run activity for this long; `0` disables it. | `--idle-unload-ms <ms>` |
 | `min_free_memory_mb` | `0` | Free-memory headroom in MiB required after an estimated model load; `0` disables the guard. | `--min-free-memory-mb <mb>` |
 | `resample_kernel_cache_mb` | `32` | MiB of resampling kernels kept for reuse across requests, evicting the least recently used first; `0` disables the cache. A kernel larger than the limit, such as the 84.5 MiB one for 44056 Hz to 16 kHz, is rebuilt on every request; raise the limit for such inputs. | `--resample-kernel-cache-mb <mb>` |
+
+**CPU pinning on Linux.** For eager LoRA loading or weight conversion, start
+with **one logical CPU per physical core** and set `--threads` to the number
+of selected CPUs. Neither `--threads` nor `--eager-load-thread` pins CPUs.
+
+```bash
+lscpu -e=CPU,CORE,SOCKET,ONLINE
+taskset -pc $$
+```
+
+From the CPUs allowed by `taskset`, pick one online CPU ID for each distinct
+`(SOCKET, CORE)` pair. Skip SMT siblings that share the same pair. For
+example, if CPUs 0–11 cover 12 distinct cores and CPUs 12–23 are their
+siblings, launch the server with:
+
+```bash
+taskset -c 0-11 ./audiocpp_server --config server.json --backend cpu --threads 12 --eager-load-thread
+```
+
+Use the IDs from your machine. If siblings are adjacent, the list might be
+`0,2,4,6,8,10,12,14,16,18,20,22`. Workers can move within the selected set.
+For the best configuration on your host, compare warmed requests with and
+without `--eager-load-thread` and against your usual unrestricted setup.
 
 > [!WARNING]
 > Lazy loading does not unload a model after each request. Used models stay
@@ -547,6 +575,11 @@ peak workspace of every inference.
 > needed by one model. `lazy_load` changes when loading happens; it does not make
 > a model smaller. The first request after an unload pays the load cost again.
 
+On Windows, [GGUF weight mapping](../../docs/gguf.md#weight-mapping) defaults to
+short-lived tensor views to reduce peak RAM during loading. Set
+`"load_options": { "gguf_mapping": "full" }` on a model to use the original
+whole-file reader.
+
 ### Logging and request limits
 
 Start with `--log --log-file server.log` when diagnosing failures. Request-body
@@ -569,7 +602,8 @@ its own [incremental body limits](api.md#post-v1audiotranscriptionslive).
 
 The default runtime runs one request per model at a time. Top-level
 `busy_timeout_ms` limits waiting for a busy model; it does **not** cancel an
-inference already running on the backend. Requests that cannot acquire the
+inference already running on the backend. [Closing the connection](#client-disconnects)
+does. Requests that cannot acquire the
 model within the policy return HTTP 503 (`server_busy`), or an error event if
 streaming headers have already been sent. The default is `300000` (5 minutes);
 `0` disables the guard. Set it above the slowest legitimate inference for that
@@ -596,6 +630,48 @@ A request may ask for a **shorter** bound than the model's ceiling but never a l
 
 Here `asr` inherits 300000, a request to `music` asking for `60000` waits 60 s, and one asking for `999999` is clamped to 900000.
 
+### Client disconnects
+
+By default, a non-streaming run whose client has closed the connection still runs
+to the end, and the next request to that model waits for it. Set the top-level
+`"cancel_on_disconnect": true` to stop the run and free the model instead. A
+request still waiting for a busy model is then dropped when its turn comes.
+
+The WebUI's Cancel button needs this setting, so asking for the UI (`--ui`, or
+`"ui": true` in the config) turns it on for every client of that server. A server
+whose UI is only on by default leaves it off. An explicit `true` or `false` always
+wins.
+
+With the setting on, in the default runtime:
+
+- On CPU the current graph is aborted. On other backends the run stops before
+  its next graph, so a model that runs as one graph finishes it first.
+- An interrupted offline session cannot be reused. The model stays loaded, and
+  its next request creates a new session, which uploads the weights again.
+- Each offline run gets a thread that checks the connection every 100 ms.
+- Streaming responses already stop at the first failed write. The batch routes
+  and `--parallel-jobs` are unchanged.
+- A client that half-closes its socket after sending the request, as `nc -N`
+  does, counts as disconnected.
+
+### Stalled streaming clients
+
+A streamed response is written while its model is held. By default, a client that
+stays connected but stops reading keeps the model busy until it reads again or
+disconnects. Set the top-level `"stream_send_timeout_ms": 30000` to drop a client
+that accepts no data for that long. The connection is closed without the final
+chunk, so the client can tell that the response is incomplete.
+
+- This covers every streamed response of the default runtime. The live routes use
+  [`live_ingest.send_timeout_ms`](api.md#post-v1audiotranscriptionslive) instead,
+  which is on by default. `--parallel-jobs` ignores this setting.
+- The limit applies to one send. Dropping a client can take a few seconds more than
+  twice the limit, because a send that moved some bytes before it stalled is tried
+  once more, and the system can restart its timer.
+- A client that plays audio as it arrives can make a send wait for several seconds,
+  because TCP reports free space only after a good part of the receive buffer has
+  been read. Keep the limit well above 10 s for such clients.
+
 ### Offline and streaming sessions
 
 For streaming endpoints, configure the model with `"mode": "streaming"` and
@@ -610,7 +686,7 @@ See [streaming_example.json](streaming_example.json):
   "port": 8080,
   "backend": "cuda",
   "device": 0,
-  "threads": 1,
+  "threads": 4,
   "lazy_load": true,
   "models": [
     {
@@ -830,6 +906,41 @@ The WebUI's browser-saved voice library is separate from this server directory;
 adding a recording in the browser does not itself create a named WAV in
 `voice_dir`.
 
+## API contract and generated reference
+
+[`server_contract.json`](server_contract.json) is the editable OpenAPI 3.1 description of the
+server HTTP API. The generated [API reference](api.md) includes request fields,
+responses, examples and streaming event formats. `GET /openapi.json` returns the
+source JSON embedded in the running binary, even without `--ui`.
+Use `/health` for build identity and `/v1/models?include_params=true` for the
+selected models' declared request options. Add `include_spec=true` for
+the complete resolved model spec, including tasks, languages and capabilities.
+
+When adding or changing an endpoint, update its JSON definition and descriptions,
+then regenerate the checked-in Markdown reference:
+
+```bash
+python -m pip install -r tools/docs/requirements.txt
+python tools/docs/generate_server_api.py
+python tests/server/test_openapi.py
+```
+
+`python tools/docs/generate_server_api.py --check` fails when `api.md` needs
+regeneration. The focused contract CI also validates OpenAPI,
+route coverage, request fields and examples. For real HTTP checks in the ordinary
+server, run:
+
+```bash
+python tests/server/test_openapi.py --server build/debug/bin/audiocpp_server
+```
+
+The HTTP check uses a lazy metadata-only registration and needs no model weights;
+server logs are saved under `build/logs/server-api-contract/http/`. The document
+is maintained documentation, not runtime request validation. Model specs keep
+model options and capabilities; HTTP formats stay here. Optional frontend modules
+and build-dependent management routes are identified in the contract. Normal C++
+builds do not require the documentation dependencies.
+
 ## Endpoints
 
 Choose the endpoint by the result and transport you need. Not every model
@@ -837,12 +948,14 @@ supports every task, mode, or optional output.
 
 | Need | Endpoint | Input / response |
 |---|---|---|
+| Discover the HTTP API | [`GET /openapi.json`](api.md#get-openapijson) | Bundled OpenAPI JSON, available without loading models or enabling the UI. |
 | Check readiness / configured IDs | <a id="get-health"></a>[`GET /health`](api.md#get-health), <a id="get-v1models"></a>[`GET /v1/models`](api.md#get-v1models) | JSON metadata, including the build version and git commit; a registered model may still be unloaded. |
 | Generate speech | <a id="post-v1audiospeech"></a>[`POST /v1/audio/speech`](api.md#post-v1audiospeech) | JSON text and voice controls; WAV by default, or streaming audio/SSE when supported. |
 | Transcribe a recording | <a id="post-v1audiotranscriptions"></a>[`POST /v1/audio/transcriptions`](api.md#post-v1audiotranscriptions) | Server-local WAV path or file upload; text/timing, optionally transcript SSE. |
-| Get timestamps or speaker labels | <a id="post-v1audiotranscriptionsdetails"></a>[`POST /v1/audio/transcriptions/details`](api.md#post-v1audiotranscriptionsdetails) | Same inputs; includes detail arrays the model actually produces. |
+| Get timestamps or speaker labels | <a id="post-v1audiotranscriptionsdetails"></a>[`POST /v1/audio/transcriptions/details`](api.md#post-v1audiotranscriptionsdetails) | Same inputs; includes detail arrays the model actually produces; with `stream=true`, also words, voice activity and segments as SSE events. |
 | Align a known transcript | <a id="post-v1audioalignments"></a>[`POST /v1/audio/alignments`](api.md#post-v1audioalignments) | Multipart WAV, text and model-required language; word alignment. |
 | Transcribe live capture | <a id="post-v1audiotranscriptionslive"></a>[`POST /v1/audio/transcriptions/live`](api.md#post-v1audiotranscriptionslive) | Incremental raw PCM input and SSE output; native full-duplex HTTP client required. |
+| Live capture with timestamps and segments | <a id="post-v1audiotranscriptionslivedetails"></a>[`POST /v1/audio/transcriptions/live/details`](api.md#post-v1audiotranscriptionslivedetails) | Same input as the live route; the events of the streaming details route. |
 | List discoverable voice names | <a id="get-v1audiovoicesmodelid"></a>[`GET /v1/audio/voices`](api.md#get-v1audiovoicesmodelid) | Configured presets, cached IDs and reference-library names, not every embedded model preset. |
 | Run another audio task | <a id="post-v1tasksrun"></a>[`POST /v1/tasks/run`](api.md#post-v1tasksrun) | Generic framework request/result, including separation and enhancement. |
 | Stream a generic task | <a id="post-v1tasksstream"></a>[`POST /v1/tasks/stream`](api.md#post-v1tasksstream) | Generic events; use `stream_format: "sse"` for incremental delivery. |
@@ -936,25 +1049,33 @@ need to evaluate the experimental one.
 ### Experimental CORS
 
 CORS is disabled by default. For trusted local browser demos on a different
-origin from the server, enable it explicitly:
+origin from the server, pass an explicit comma-separated origin allowlist (preferred)
+or `"*"`:
 
 ```bash
-build/debug/bin/audiocpp_server --config server.json --cors-origins "*"
+build/debug/bin/audiocpp_server --config server.json \
+  --cors-origins "http://localhost:3000,http://127.0.0.1:5173"
 ```
 
-or add this server-level field to `server.json`:
+or add this server-level field to `server.json` (either a comma-separated string,
+a JSON array of origins, or `"*"`):
 
 ```json
 {
-  "cors_origins": "*"
+  "cors_origins": ["http://localhost:3000", "http://127.0.0.1:5173"]
 }
 ```
 
+Each explicit origin must use `http://` or `https://` with `host[:port]` and no
+path or trailing slash. Whenever CORS is enabled, responses include `Vary: Origin`
+(preserving any existing `Vary` values), and matching origins receive
+`Access-Control-Allow-Origin`.
+
 > [!WARNING]
 > CORS is not authentication. This experimental support is intended for trusted
-> local web apps only. With `"*"`, any browser origin can make cross-origin API
-> requests and consume local CPU/GPU resources. Do not expose the server on an
-> untrusted network.
+> local web apps only. Prefer an explicit origin allowlist over `"*"`: with `"*"`,
+> any browser origin can make cross-origin API requests and consume local CPU/GPU
+> resources. Do not expose the server on an untrusted network.
 
 ### Experimental parallel model slots
 
@@ -1024,3 +1145,21 @@ when teardown starts; unload completes when resources have been destroyed, and
 physical-memory guards still apply. Registry lookup/snapshot locks never span
 model admission or metadata waits. See the
 [behavior contract](../../docs/maintainers/parallel_server_behavior_contract.md).
+
+## Offline audio output gain and limiting
+
+For complete `/v1/audio/speech` WAV or JSON responses, configure
+`output_gain_db` (default `0`), `peak_policy` (`hard_clip`, the default, or
+`lookahead`), and `ceiling_dbfs` (default `-1`). Gain is applied before the
+existing lookahead limiter and final encoding. With default settings, processing
+is bypassed and output is unchanged.
+
+Set these fields at the root of `server.json` for defaults, or inside a model
+entry for an override. Explicit `--output-gain-db`, `--peak-policy`, and
+`--ceiling-dbfs` command-line fields override configuration fields. The same
+flags control non-streaming CLI WAV output.
+
+This processing supports complete responses only. Active gain or lookahead
+limiting rejects streaming speech requests and streaming CLI output explicitly.
+Generic task and recipe outputs remain unchanged. A streaming model can still
+use these controls when returning a complete speech response.

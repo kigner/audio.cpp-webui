@@ -7,6 +7,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 
@@ -89,7 +90,7 @@ std::vector<float> box_smooth(const std::vector<float> & values, int64_t radius)
 }
 
 template <typename T>
-void write_scalar(std::ofstream & out, const T & value) {
+void write_scalar(std::ostream & out, const T & value) {
     out.write(reinterpret_cast<const char *>(&value), sizeof(T));
 }
 
@@ -193,14 +194,13 @@ const char * wav_sample_format_name(WavSampleFormat format) {
 }
 
 void write_wav(
-    const std::filesystem::path & path,
+    std::ostream & out,
     int sample_rate,
     int channel_count,
     const std::vector<float> & audio,
     const WavWriteOptions & options) {
-    std::ofstream out(path, std::ios::binary);
     if (!out) {
-        throw std::runtime_error("could not open WAV output: " + path.string());
+        throw std::runtime_error("WAV output stream is not writable");
     }
     if (sample_rate <= 0) {
         throw std::runtime_error("sample rate must be positive");
@@ -265,11 +265,18 @@ void write_wav(
     // rather than per sample. When nothing exceeds the ceiling it returns 0 dB
     // and the copy is bit-identical to the input.
     std::vector<float> limited;
-    if (options.peak_policy == WavPeakPolicy::LookaheadLimit) {
+    const bool process = options.output_gain_db != 0.0F || options.peak_policy == WavPeakPolicy::LookaheadLimit;
+    if (process) {
+        const float gain = std::pow(10.0F, options.output_gain_db / 20.0F);
+        if (!std::isfinite(options.output_gain_db) || !std::isfinite(gain))
+            throw std::runtime_error("output_gain_db must produce a finite gain");
         limited = audio;
-        apply_lookahead_limiter_in_place(limited, channel_count, sample_rate, options.limiter);
+        if (options.output_gain_db != 0.0F)
+            for (auto & sample : limited) sample *= gain;
+        if (options.peak_policy == WavPeakPolicy::LookaheadLimit)
+            apply_lookahead_limiter_in_place(limited, channel_count, sample_rate, options.limiter);
     }
-    const std::vector<float> & source = options.peak_policy == WavPeakPolicy::LookaheadLimit ? limited : audio;
+    const std::vector<float> & source = process ? limited : audio;
 
     // Float32 is the format whose point is that it has no ceiling, so the hard
     // clamp does not apply to it; an explicit limiter still does.
@@ -341,7 +348,26 @@ void write_wav(
             used = 0;
         }
     }
-    out.write(block.data(), static_cast<std::streamsize>(used));
+    if (used > 0) {
+        out.write(block.data(), static_cast<std::streamsize>(used));
+    }
+    if (!out) {
+        throw std::runtime_error("failed to write WAV output");
+    }
+}
+
+void write_wav(
+    const std::filesystem::path & path,
+    int sample_rate,
+    int channel_count,
+    const std::vector<float> & audio,
+    const WavWriteOptions & options) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        throw std::runtime_error("could not open WAV output: " + path.string());
+    }
+    write_wav(out, sample_rate, channel_count, audio, options);
+    out.flush();
     if (!out) {
         throw std::runtime_error("failed to write WAV output: " + path.string());
     }

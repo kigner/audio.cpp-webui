@@ -1,3 +1,4 @@
+#include "test_cpu_threads.h"
 #include "engine/framework/core/backend_weight_store.h"
 #include "engine/framework/core/prepared_graph.h"
 #include "engine/framework/debug/trace.h"
@@ -26,7 +27,8 @@ void compare(const std::vector<float> & actual, const std::vector<float> & expec
     }
 }
 
-void test_block(core::ExecutionContext & execution, bool packed, bool zero_qk = false, bool rounded = false) {
+void test_block(core::ExecutionContext & execution, bool packed, bool zero_qk = false, bool rounded = false,
+    bool tiled = false) {
     constexpr int hidden = 8, steps = 3, kernel = 4;
     const int heads = packed ? 2 : 4, dim = packed ? 64 : 32;
     const int batch = packed ? 2 : 1, key_heads = 2;
@@ -76,6 +78,7 @@ void test_block(core::ExecutionContext & execution, bool packed, bool zero_qk = 
     config.conv_kernel = kernel;
     config.projection_precision = GGML_PREC_F32;
     config.qk_norm = packed ? modules::GatedDeltaNetQkNorm::SumSquares : modules::GatedDeltaNetQkNorm::L2;
+    if (tiled) config.value_head_order = modules::GatedDeltaNetValueHeadOrder::Tiled;
     config.norm_epsilon = 1e-5F;
     // Amplify the distinction between clamp and additive-epsilon normalization.
     config.qk_epsilon = .04F;
@@ -153,7 +156,7 @@ void test_block(core::ExecutionContext & execution, bool packed, bool zero_qk = 
                 convolved[c] = round(silu(round(sum)));
             }
             for (int h = 0; h < heads; ++h) {
-                const int kh = h / (heads / key_heads);
+                const int kh = tiled ? h % key_heads : h / (heads / key_heads);
                 std::vector<float> q(dim), k(dim), values(dim), attended(dim);
                 float qsum = 0, ksum = 0;
                 for (int i = 0; i < dim; ++i) {
@@ -241,7 +244,7 @@ int main(int argc, char ** argv) {
     try {
         engine::debug::configure_logging({true, std::nullopt});
         const auto start = std::chrono::steady_clock::now();
-        core::BackendConfig config; config.type = core::BackendType::Cpu; config.threads = 8;
+        core::BackendConfig config; config.type = core::BackendType::Cpu; config.threads = engine::test::cpu_threads(8);
         if (argc > 1 && std::string(argv[1]) == "cuda") config.type = core::BackendType::Cuda;
         if (argc > 1 && std::string(argv[1]) == "vulkan") config.type = core::BackendType::Vulkan;
         core::ExecutionContext execution(config);
@@ -250,6 +253,7 @@ int main(int argc, char ** argv) {
         test_block(execution, false, true);
         test_block(execution, true, true);
         test_block(execution, false, false, true);
+        test_block(execution, false, false, false, true);
         engine::debug::timing_log_scalar("session.wall_ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         std::cout << "Gated DeltaNet module scalar and state-continuity tests passed\n";
     } catch (const std::exception & error) { std::cerr << error.what() << '\n'; return 1; }

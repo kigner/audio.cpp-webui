@@ -7,6 +7,7 @@
 #include "engine/framework/io/json.h"
 #include "engine/framework/io/text.h"
 #include "engine/framework/model_spec/package.h"
+#include "engine/framework/runtime/errors.h"
 #include "engine/framework/runtime/options.h"
 #include "engine/framework/runtime/registry.h"
 
@@ -80,56 +81,6 @@ bool is_gguf_path(const std::filesystem::path & path) {
     return extension == ".gguf";
 }
 
-// UTF-8 helpers for the JP-aware join: only the boundary code points matter.
-uint32_t decode_first_code_point(const std::string & text) {
-    const auto * data = reinterpret_cast<const unsigned char *>(text.data());
-    const size_t size = text.size();
-    if (size == 0) {
-        return 0;
-    }
-    const unsigned char lead = data[0];
-    if (lead < 0x80) {
-        return lead;
-    }
-    size_t length = 0;
-    uint32_t code = 0;
-    if ((lead & 0xE0) == 0xC0) {
-        length = 2;
-        code = lead & 0x1F;
-    } else if ((lead & 0xF0) == 0xE0) {
-        length = 3;
-        code = lead & 0x0F;
-    } else if ((lead & 0xF8) == 0xF0) {
-        length = 4;
-        code = lead & 0x07;
-    } else {
-        return 0xFFFD;
-    }
-    if (size < length) {
-        return 0xFFFD;
-    }
-    for (size_t i = 1; i < length; ++i) {
-        if ((data[i] & 0xC0) != 0x80) {
-            return 0xFFFD;
-        }
-        code = (code << 6) | (data[i] & 0x3F);
-    }
-    return code;
-}
-
-uint32_t decode_last_code_point(const std::string & text) {
-    const auto * data = reinterpret_cast<const unsigned char *>(text.data());
-    size_t size = text.size();
-    if (size == 0) {
-        return 0;
-    }
-    size_t start = size - 1;
-    while (start > 0 && (data[start] & 0xC0) == 0x80) {
-        --start;
-    }
-    return decode_first_code_point(text.substr(start));
-}
-
 }  // namespace
 
 GraniteSpeech5RequestOptions granite_speech5_resolve_request_options(
@@ -162,7 +113,7 @@ GraniteSpeech5RequestOptions granite_speech5_resolve_request_options(
 
     if (const auto max_tokens = runtime::parse_int_option(request.options, {"max_tokens"})) {
         if (*max_tokens < kGraniteSpeech5MinMaxTokens || *max_tokens > kGraniteSpeech5MaxMaxTokens) {
-            throw std::runtime_error(
+            throw runtime::InvalidRequestError(
                 "granite_speech5 max_tokens must be in [1, 16383], got " +
                 std::to_string(*max_tokens));
         }
@@ -174,7 +125,7 @@ GraniteSpeech5RequestOptions granite_speech5_resolve_request_options(
         resolved.chunk_mode != engine::audio::AudioChunkMode::Fixed &&
         resolved.chunk_mode != engine::audio::AudioChunkMode::Vad &&
         resolved.chunk_mode != engine::audio::AudioChunkMode::None) {
-        throw std::runtime_error(
+        throw runtime::InvalidRequestError(
             "granite_speech5 audio_chunk_mode must be auto, fixed, vad, or none");
     }
 
@@ -183,7 +134,7 @@ GraniteSpeech5RequestOptions granite_speech5_resolve_request_options(
         if (seconds.has_value()) {
             if (!std::isfinite(*seconds) || *seconds <= 0.0F ||
                 *seconds > kGraniteSpeech5MaxChunkSeconds) {
-                throw std::runtime_error(
+                throw runtime::InvalidRequestError(
                     "granite_speech5 audio_chunk_duration_sec must be positive finite <= 120");
             }
             resolved.chunk_duration_sec = *seconds;
@@ -283,12 +234,10 @@ void granite_speech5_append_chunk_text(std::string & merged, std::string chunk_t
     if (chunk_text.empty()) {
         return;
     }
-    if (!merged.empty()) {
-        const uint32_t last = decode_last_code_point(merged);
-        const uint32_t first = decode_first_code_point(chunk_text);
-        if (last < 0x80 && first < 0x80) {
-            merged.push_back(' ');
-        }
+    // Only ASCII-to-ASCII boundaries need a space. Every byte of a multibyte scalar is non-ASCII.
+    if (!merged.empty() && static_cast<unsigned char>(merged.back()) < 0x80 &&
+        static_cast<unsigned char>(chunk_text.front()) < 0x80) {
+        merged.push_back(' ');
     }
     merged += chunk_text;
 }
@@ -586,7 +535,7 @@ std::unique_ptr<GraniteSpeech5LoadedModel> load_granite_speech5_model(
     capabilities.supported_tasks = {
         {runtime::VoiceTaskKind::Asr, {runtime::RunMode::Offline}},
     };
-    capabilities.languages = {"en", "fr", "de", "es", "pt", "ja"};
+    capabilities.languages = source_languages.tags();
     capabilities.supports_timestamps = false;
 
     return std::make_unique<GraniteSpeech5LoadedModel>(
@@ -606,7 +555,7 @@ public:
         out.supported_tasks = {
             {runtime::VoiceTaskKind::Asr, {runtime::RunMode::Offline}},
         };
-        out.languages = {"en", "fr", "de", "es", "pt", "ja"};
+        out.languages = source_languages.tags();
         out.supports_timestamps = false;
         return out;
     }

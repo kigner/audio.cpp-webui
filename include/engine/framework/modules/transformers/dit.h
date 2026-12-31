@@ -19,9 +19,10 @@ namespace engine::modules {
 
 enum class DitModulation { None, PerLayer, SharedTable, AdaptiveRms };
 enum class DitProjectionType { Native, Bf16Autocast };
+enum class DitInputEmbedding { Configured, None };
 enum class DitQKNorm { None, Heads, Projection };
 enum class DitResidualGate { Linear, SigmoidOneMinus };
-enum class DitNormalization { Layer, Rms };
+enum class DitNormalization { Layer, Rms, None };
 enum class DitFeedForward { Gelu, SwiGlu };
 enum class DitEmbeddingActivation { Silu, Gelu };
 
@@ -35,6 +36,8 @@ struct DitAttentionConfig {
     ScaledDotProductAttentionLowering lowering = ScaledDotProductAttentionLowering::Flash;
     bool differential = false;
     ggml_prec precision = GGML_PREC_F32;
+    // F32 binds separate query weights as F32 and preserves F32 projection inputs.
+    ggml_prec query_projection_precision = GGML_PREC_DEFAULT;
 };
 
 struct DitConfig {
@@ -49,10 +52,16 @@ struct DitConfig {
     ggml_prec projection_precision = GGML_PREC_DEFAULT;
     DitResidualGate residual_gate = DitResidualGate::Linear;
     DitNormalization normalization = DitNormalization::Layer;
+    // Unset inherits normalization; None passes the residual directly to cross-attention.
+    std::optional<DitNormalization> cross_normalization;
+    // Add the stack's initial hidden state after these one-based layer indices.
+    std::vector<int64_t> residual_layers;
     DitFeedForward feed_forward = DitFeedForward::Gelu;
     GeluApproximation gelu_approximation = GeluApproximation::Tanh;
     DitAttentionConfig self_attention;
     DitAttentionConfig cross_attention;
+    // Explicit cross-attention RoPE; cross_attention.rotary keeps its previous ignored behavior.
+    std::optional<RoPEConfig> cross_rotary;
     int64_t context_dim = 0;
     int64_t global_dim = 0;
     int64_t memory_tokens = 0;
@@ -68,6 +77,8 @@ struct DitConfig {
     // DitRuntime exposes this composition through prepare_conditioning and
     // predict/predict_cfg/sample, rather than its hidden-token sequence API.
     bool prepend_condition_token = false;
+    // None accepts already-embedded tokens with width hidden_size.
+    DitInputEmbedding input_embedding = DitInputEmbedding::Configured;
 };
 
 // Checkpoint naming belongs to binding, not architecture or graph dispatch.
