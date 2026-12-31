@@ -47,7 +47,7 @@ async function createManagedPage(installedIds, initialModels = [], options = {})
   const registered = new Map(initialModels.map((model) => [model.id, model]));
   const loads = [];
   const errors = [];
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 } });
   const page = await context.newPage();
   page.on('pageerror', (error) => errors.push(error.message));
 
@@ -180,7 +180,7 @@ try {
   // 5. Server-configured mode keeps all static choices
   {
     const errors = [];
-    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 } });
     const page = await context.newPage();
     page.on('pageerror', (error) => errors.push(error.message));
     await page.route('**/health', (route) => route.fulfill({
@@ -226,7 +226,7 @@ try {
   for (const uiManagement of [false, true]) {
     for (const rsFtw of [false, true]) {
       const errors = [];
-      const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+      const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 } });
       const page = await context.newPage();
       page.on('pageerror', error => errors.push(error.message));
       const id = rsFtw ? 'custom-rs' : 'custom-original';

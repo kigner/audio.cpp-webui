@@ -468,17 +468,19 @@ class ScenarioProjects:
                     continue
         return {"projects": sorted(projects, key=lambda p: p["updated_at"], reverse=True)}
 
-    def models(self, task):
+    def models(self, task, entries=None):
         result = []
         specs = getattr(self.b, "MODEL_SPECS", {})
-        for entry in self.b.catalog_models():
-            if task_for(entry) != task:
+        for entry in self.b.catalog_models() if entries is None else entries:
+            if task_for(entry) != task or (task == "asr" and entry["family"] == "fish_realtime"):
                 continue
             profile = self.b.profile_for(entry)
             spec = specs.get(entry["family"], {})
-            languages = model_languages(entry, spec, profile, self.b.params_for(entry["id"])) or spec.get("languages", [])
+            params = (self.b.params_for_entry(entry) if hasattr(self.b, "params_for_entry")
+                      else self.b.params_for(entry["id"]))
+            languages = model_languages(entry, spec, profile, params) or spec.get("languages", [])
             voices = []
-            for parameter in self.b.params_for(entry["id"]):
+            for parameter in params:
                 if parameter.get("name") in {"voice", "voice_id", "speaker"} and parameter.get("choices"):
                     voices = [v[1] if isinstance(v, (list, tuple)) else v for v in parameter["choices"]]
                     break
@@ -496,7 +498,13 @@ class ScenarioProjects:
 
     def recommend(self, models, language, task):
         language = language_code(language)
-        candidates = [m for m in models if m["installed"] and (language == "auto" or not m["languages"] or language in {language_code(v) for v in m["languages"]})]
+        candidates = [m for m in models if m["installed"] and
+                      (language == "auto" or not m["languages"] or
+                       language in {language_code(v) for v in m["languages"]})]
+        if language == "auto" and task == "asr":
+            # A monolingual pack can supply an explicit language. A multilingual
+            # pack requires a user choice, so do not suggest it for detection.
+            candidates = [m for m in candidates if m.get("family") != "tinyasr" or len(m["languages"]) == 1]
         vram = getattr(self.b, "LOCAL_VRAM_GB", None)
         if vram:
             suitable = [m for m in candidates if not m["min_vram_gb"] or m["min_vram_gb"] <= vram]
@@ -508,9 +516,17 @@ class ScenarioProjects:
                                       not m.get("timestamps") if task == "asr" else m["voice_mode"] == "reference"))
         return {"id": candidates[0]["id"], "reason": "已安装，支持当前语言" + ("，可生成真实字幕时间戳" if task == "asr" and candidates[0]["timestamps"] else "，适合当前设备")} if candidates else None
 
+    @staticmethod
+    def separation_models(entries):
+        supported = {"htdemucs", "htdemucs_6stems", "bs_roformer", "mel_band_roformer"}
+        return [e for e in entries if e.get("installed") and e["family"] in supported
+                and task_for(e) == "separation"]
+
     def capabilities(self, source_language="auto", target_language="en"):
-        asr, tts = self.models("asr"), self.models("tts")
+        entries = self.b.catalog_models()
+        asr, tts = self.models("asr", entries), self.models("tts", entries)
         return {"asr_models": asr, "tts_models": tts,
+                "separation_available": bool(self.separation_models(entries)),
                 "recommended_asr": self.recommend(asr, source_language, "asr"),
                 "recommended_tts": self.recommend(tts, target_language, "tts"),
                 "llm_defaults": {"url": os.environ.get("AUDIOCPP_LLM_BASE_URL", "https://api.deepseek.com/v1"),
@@ -831,7 +847,7 @@ class ScenarioProjects:
             p["original_audio_path"] = Path(media.extract_audio(root / p["media"]["path"], root / "original.wav", cancel=job["cancel"])).name
         if p["has_background"] and not p.get("separated"):
             self.checkpoint(job, "正在分离人声与背景音乐…", .06, "separate")
-            entries = [e for e in self.b.catalog_models() if task_for(e) == "separation" and e.get("installed") and e["family"] in {"htdemucs", "htdemucs_6stems", "bs_roformer", "mel_band_roformer"}]
+            entries = self.separation_models(self.b.catalog_models())
             if not entries:
                 raise ValueError("素材含背景音乐，请先在模型中心准备音源分离模型（HTDemucs）。")
             entries.sort(key=lambda e: e["family"] != "htdemucs_6stems")
@@ -907,6 +923,14 @@ class ScenarioProjects:
         params = {x["name"] for x in spec.get("options", {}).get("request", [])}
         options = {"return_timestamps": True} if "return_timestamps" in params and entry["family"] != "qwen3_asr" else {}
         language = language_code(p["source_language"])
+        if entry["family"] == "tinyasr":
+            languages = entry["languages"]
+            if language == "auto" and len(languages) == 1:
+                language = languages[0]
+            if language not in languages:
+                raise ValueError("请为 TinyASR 选择语言包支持的源语言：" + " / ".join(languages))
+            options.update(language=language, return_timestamps=True)
+            p["detected_language"] = language
         if entry["family"] == "crisperwhisper":
             if language == "auto":
                 detector = next((e for e in self.b.catalog_models() if e.get("family") == "qwen3_asr" and e.get("installed")), None)

@@ -1,10 +1,11 @@
 import {t, uiText, uiAttr, html, textHTML, applyLanguage} from './i18n.js';
 const LANGUAGES=[['en','英语'],['zh','中文'],['ja','日语'],['ko','韩语'],['fr','法语'],['de','德语'],['es','西班牙语'],['it','意大利语'],['pt','葡萄牙语'],['ru','俄语'],['ar','阿拉伯语']];
+const SOURCE_LANGUAGES=[...LANGUAGES,['az','阿塞拜疆语'],['cs','捷克语'],['fa','波斯语'],['hi','印地语'],['id','印度尼西亚语'],['km','高棉语'],['mr','马拉地语'],['ms','马来语'],['pl','波兰语'],['sk','斯洛伐克语'],['tr','土耳其语'],['uk','乌克兰语'],['ur','乌尔都语'],['uz','乌兹别克语']];
 const escape=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const terminal=status=>['completed','done','failed','cancelled','error'].includes(status);
 const clock=value=>{const n=Math.max(0,Math.round(Number(value||0)*1000));return `${String(Math.floor(n/3600000)).padStart(2,'0')}:${String(Math.floor(n/60000)%60).padStart(2,'0')}:${String(Math.floor(n/1000)%60).padStart(2,'0')}.${String(n%1000).padStart(3,'0')}`;};
 function seconds(value){if(/^\d+(\.\d+)?$/.test(value))return Number(value);const match=/^(\d+):(\d{2}):(\d{2})[,.](\d{1,3})$/.exec(value);return match&&Number(match[2])<60&&Number(match[3])<60?Number(match[1])*3600+Number(match[2])*60+Number(match[3])+Number(match[4].padEnd(3,'0'))/1000:NaN;}
-const langName=value=>value==='auto'?'自动检测':LANGUAGES.find(([id])=>id===value)?.[1]||value||'自动检测';
+const langName=value=>value==='auto'?'自动检测':SOURCE_LANGUAGES.find(([id])=>id===value)?.[1]||value||'自动检测';
 
 export function createScenarioStudio({root,api,showToast,navigate,plainMessage=value=>String(value??'')}){
   const preferenceKey='audiocpp.scenario.preferences';
@@ -21,7 +22,7 @@ export function createScenarioStudio({root,api,showToast,navigate,plainMessage=v
   function preferenceValues(source){
     const values={};
     for(const key of ['asr_model','tts_model','tts_voice'])if(typeof source[key]==='string')values[key]=source[key].slice(0,200);
-    for(const key of ['source_language','target_language'])if(LANGUAGES.some(([id])=>id===source[key])||key==='source_language'&&source[key]==='auto')values[key]=source[key];
+    for(const key of ['source_language','target_language'])if((key==='source_language'?SOURCE_LANGUAGES:LANGUAGES).some(([id])=>id===source[key])||key==='source_language'&&source[key]==='auto')values[key]=source[key];
     for(const key of ['has_background','video_follows_audio','tts_user_choice'])if(typeof source[key]==='boolean')values[key]=source[key];
     for(const key of ['voice_volume','background_volume']){const value=source.mix?.[key];if(typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=(key==='voice_volume'?1.5:1))(values.mix||={})[key]=value;}
     if(['translation','bilingual','none'].includes(source.options?.subtitle_mode))values.options={subtitle_mode:source.options.subtitle_mode};
@@ -62,9 +63,25 @@ export function createScenarioStudio({root,api,showToast,navigate,plainMessage=v
   function edited(input){markDirty();const ready=root.querySelector('[data-scene-action="voice-ready"]');if(ready)ready.disabled=segments().some(invalidAudio);const exportButton=root.querySelector('[data-scene-action="export"]');if(exportButton)exportButton.disabled=!state.project?.preview;root.querySelector('.scene-downloads')?.classList.add('scene-downloads-stale');const row=input.closest('.scene-cue,.scene-translation-cue,.scene-voice-cue');if(row&&state.scenario==='dubbing'&&!row.querySelector('.scene-stale')){const note=document.createElement('small');note.className='scene-stale scene-edit-note';uiText(note, input.dataset.sceneEdit==='text'?'原文已修改，相关译文与配音需更新':input.dataset.sceneTime?'时间已修改，请重新确认并检查混音':input.hasAttribute('data-scene-speed')?'配音倍速已调整，需重新混音':'修改已记录，相关配音需重新生成');row.append(note);}if(root.querySelector('[data-scene-player="preview"]')&&!state.project?.preview){const media=root.querySelector('.scene-media');if(media){media.dataset.previewStale='';uiAttr(media, 'title', '混音参数已修改，请重新生成混音预览。');}}syncSubtitleTracks();}
   function selectedModel(kind){return state.project?.[`${kind}_model`]||state[`${kind}_model`]||state.capabilities[`recommended_${kind}`]?.id||'';}
   function supportsLanguage(model,language){const aliases={english:'en',chinese:'zh',japanese:'ja',korean:'ko',french:'fr',german:'de',spanish:'es',italian:'it',portuguese:'pt',russian:'ru',arabic:'ar'};return model&&(!model.languages?.length||model.languages.some(v=>(aliases[String(v).toLowerCase()]||String(v).toLowerCase().split(/[-_]/)[0])===language));}
+  function packLanguages(){
+    const model=state.capabilities.asr_models?.find(item=>item.id===selectedModel('asr'));
+    return model?.family==='tinyasr'?model.languages:[];
+  }
+  function separateBackground(){
+    return state.project?.has_background??state.has_background??!!state.capabilities.separation_available;
+  }
+  function sourceLanguage(){
+    const saved=state.project?.source_language||state.source_language||'auto',pack=packLanguages();
+    return pack.length&&!pack.includes(saved)?pack[0]:saved;
+  }
+  function sourcePicker(){
+    const pack=packLanguages();
+    const items=pack.length?pack.map(code=>[code,langName(code)]):[['auto','自动检测'],...SOURCE_LANGUAGES];
+    return select('source_language',items,sourceLanguage());
+  }
   function modelPicker(kind){
     const models=state.capabilities[`${kind}_models`]||[],selected=selectedModel(kind),recommended=state.capabilities[`recommended_${kind}`];
-    const values=models.map(model=>[model.id,`${model.name}${model.id===recommended?.id?' · 推荐':''}${model.installed?'':' · 未安装'}`]);
+    const values=models.map(model=>[model.id,`${t(model.name)}${model.id===recommended?.id?' · 推荐':''}${model.installed?'':' · 未安装'}`]);
     if(selected&&!values.some(([id])=>id===selected))values.unshift([selected,selected]);
     return `<div class="scene-model-choice">${select(`${kind}_model`,[['','选择模型'],...values],selected)}</div>`;
   }
@@ -148,7 +165,7 @@ export function createScenarioStudio({root,api,showToast,navigate,plainMessage=v
   function stepDone(step){const p=state.project;return !!p&&({import:!!p.media,review:p.confirmed_source,translate:p.confirmed_translation,voice:p.confirmed_audio,export:!!p.exports?.length})[step];}
   function renderImport(){
     const p=state.project,hasSubs=!!segments().length||!!state.subtitle;
-    return html`<div class="scene-import-grid"><div class="scene-import-media">${p?mediaView():html`<div class="scene-dropzone" data-scene-drop tabindex="0" role="button" aria-label="添加音频或视频"><svg class="icon" aria-hidden="true"><use href="#icon-file"/></svg><strong>拖入音频或视频文件</strong><span>MP4、MOV、MKV、WebM、WAV、MP3、M4A、FLAC</span><div class="scene-actions scene-resume-actions">${btn(state.resumeId?'更换素材':'选择文件','upload','primary',busy()?'disabled':'')}${state.resumeId?btn('继续上次任务','resume','secondary small-button',busy()?'disabled':''):''}</div><input type="file" data-scene-upload="media" accept="audio/*,video/*,.mkv" hidden></div>`}${renderImportExtra()}</div><div class="scene-import-options"><div class="scene-form-grid">${field('源语言',select('source_language',[['auto','自动检测'],...LANGUAGES],p?.source_language||state.source_language||'auto'))}${state.scenario==='dubbing'?field('目标语言',select('target_language',LANGUAGES,p?.target_language||state.target_language||'en')):''}<div class="scene-field"><span>识别模型</span>${modelPicker('asr')}</div>${state.scenario==='dubbing'?html`<div class="scene-field"><span>配音模型</span>${modelPicker('tts')}</div>`:''}</div><div class="scene-import-action"><label class="scene-check"><input type="checkbox" data-scene-field="has_background" ${(p?.has_background??state.has_background??true)?'checked':''} ${busy()?'disabled':''}>分离背景音乐</label>${btn(hasSubs?'下一步：校对字幕':'开始识别',hasSubs?'review':'recognize','primary',busy()||!p&&!state.media?'disabled':'')}</div></div></div>`;
+    return html`<div class="scene-import-grid"><div class="scene-import-media">${p?mediaView():html`<div class="scene-dropzone" data-scene-drop tabindex="0" role="button" aria-label="添加音频或视频"><svg class="icon" aria-hidden="true"><use href="#icon-file"/></svg><strong>拖入音频或视频文件</strong><span>MP4、MOV、MKV、WebM、WAV、MP3、M4A、FLAC</span><div class="scene-actions scene-resume-actions">${btn(state.resumeId?'更换素材':'选择文件','upload','primary',busy()?'disabled':'')}${state.resumeId?btn('继续上次任务','resume','secondary small-button',busy()?'disabled':''):''}</div><input type="file" data-scene-upload="media" accept="audio/*,video/*,.mkv" hidden></div>`}${renderImportExtra()}</div><div class="scene-import-options"><div class="scene-form-grid">${field('源语言',sourcePicker())}${state.scenario==='dubbing'?field('目标语言',select('target_language',LANGUAGES,p?.target_language||state.target_language||'en')):''}<div class="scene-field"><span>识别模型</span>${modelPicker('asr')}</div>${state.scenario==='dubbing'?html`<div class="scene-field"><span>配音模型</span>${modelPicker('tts')}</div>`:''}</div>${packLanguages().length?html`<p class="small muted">TinyASR 离线识别，自带时间戳。纯人声可以关闭背景音乐分离。</p>`:''}<div class="scene-import-action"><label class="scene-check"><input type="checkbox" data-scene-field="has_background" ${separateBackground()?'checked':''} ${busy()?'disabled':''}>分离背景音乐</label>${btn(hasSubs?'下一步：校对字幕':'开始识别',hasSubs?'review':'recognize','primary',busy()||!p&&!state.media?'disabled':'')}</div></div></div>`;
   }
   function empty(message,label,step){return `<div class="scene-empty">${renderTaskMessage()}<p>${textHTML(plainMessage(message))}</p>${btn(label,`step-${step}`,'primary')}</div>`;}
   function edit(segment,index,key){return html`<textarea rows="1" data-scene-edit="${key}" data-segment="${escape(segment.id)}" aria-label="第 ${index+1} 句${key==='text'?'原文':'译文'}" ${busy()?'disabled':''}>${escape(segment[key])}</textarea>`;}
@@ -198,9 +215,86 @@ export function createScenarioStudio({root,api,showToast,navigate,plainMessage=v
     }
     stopAtCueEnd(player);
   }
+  // Replace literal text within individual source cues. Preview and selection use
+  // the original cue IDs, never row positions in the filtered search result.
+  function openCorrection(){
+    if(busy()||!segments().length)return;
+    const dialog=document.createElement('dialog');
+    dialog.className='scene-correction';
+    dialog.setAttribute('aria-labelledby','scene-correction-title');
+    dialog.innerHTML=html`
+      <h2 id="scene-correction-title">批量校正原文</h2>
+      <div class="scene-correction-inputs">
+        <label>查找<input data-find type="text" maxlength="128" autocomplete="off"></label>
+        <label>替换为<input data-replacement type="text" maxlength="128" autocomplete="off"></label>
+      </div>
+      <p class="small muted">逐句精确匹配，区分大小写。仅修改勾选的原文，保留时间码。已有的译文和配音需重新核对。</p>
+      <div class="scene-correction-bar"><label><input type="checkbox" data-all>全选</label><span data-count aria-live="polite"></span></div>
+      <div class="scene-correction-items"></div>
+      <div class="scene-correction-footer"><button type="button" class="button secondary" data-dismiss>取消</button><button type="button" class="button primary" data-apply disabled>应用校正</button></div>`;
+    const find=dialog.querySelector('[data-find]'),replacement=dialog.querySelector('[data-replacement]');
+    const all=dialog.querySelector('[data-all]'),count=dialog.querySelector('[data-count]');
+    const list=dialog.querySelector('.scene-correction-items'),apply=dialog.querySelector('[data-apply]');
+    const projectId=state.project.id;
+    let rows=[];
+    function update(){
+      const n=rows.filter(row=>row.box.checked).length;
+      count.textContent=t(`已选 ${n} / ${rows.length} 句`);
+      all.disabled=!rows.length;all.checked=!!n&&n===rows.length;all.indeterminate=!!n&&!all.checked;
+      apply.disabled=!n||!replacement.value.trim()||replacement.value===find.value;
+    }
+    function preview(){
+      const term=find.value,fragment=document.createDocumentFragment();
+      const choices=new Map(rows.map(row=>[row.id,row.box.checked]));
+      rows=[];
+      segments().forEach((cue,index)=>{
+        if(!term.trim()||!cue.text.includes(term))return;
+        const line=document.createElement('label'),box=document.createElement('input');
+        box.type='checkbox';box.checked=choices.get(cue.id)??true;
+        const info=document.createElement('small'),text=document.createElement('span');
+        info.textContent=`${index+1} · ${clock(cue.start)}`;
+        const parts=cue.text.split(term);
+        parts.forEach((part,i)=>{
+          if(i){
+            const mark=document.createElement('mark');
+            mark.textContent=replacement.value||term;
+            text.append(mark);
+          }
+          text.append(part);
+        });
+        rows.push({id:cue.id,before:cue.text,after:parts.join(replacement.value),box});
+        line.append(box,info,text);fragment.append(line);
+      });
+      list.replaceChildren(fragment);update();
+    }
+    find.value=state.filter.slice(0,128);
+    find.oninput=()=>{rows=[];preview();};replacement.oninput=preview;
+    all.onchange=()=>{for(const row of rows)row.box.checked=all.checked;update();};
+    list.onchange=update;
+    dialog.querySelector('[data-dismiss]').onclick=()=>dialog.close();
+    dialog.onclose=()=>dialog.remove();
+    apply.onclick=()=>{
+      if(apply.disabled||busy())return;
+      const changes=rows.filter(row=>row.box.checked);
+      const current=new Map(segments().map(cue=>[cue.id,cue]));
+      dialog.close();
+      if(state.project?.id!==projectId||changes.some(row=>current.get(row.id)?.text!==row.before)){
+        showToast(t('字幕已变化，请重新检查匹配结果。'));return;
+      }
+      for(const row of changes){
+        const cue=current.get(row.id);
+        cue.text=row.after;invalidate('source',cue);
+      }
+      state.filter='';markDirty();
+      void run(async()=>{await save();showToast(t(`已校正 ${changes.length} 句原文`));});
+    };
+    root.querySelector('[data-scene-player="source"]')?.pause();
+    root.append(dialog);preview();dialog.showModal();
+    (find.value?replacement:find).focus();
+  }
   function renderReview(){
     if(!segments().length)return busy()?`${mediaView()}<div class="scene-empty">${renderTaskMessage()}</div>`:empty('请先识别或导入字幕。','导入素材','import');
-    return html`<div class="scene-review-grid ${state.project.media.has_video?'has-video':'audio-only'}"><div class="scene-review-media">${mediaView()}${renderTaskMessage()}</div><div class="scene-review-editor"><div class="scene-review-toolbar">${renderSearch()}<span class="muted small" data-scene-count>${state.filter?`${visibleSegments().length} / `:''}${segments().length} 句</span><label class="scene-follow"><input type="checkbox" data-scene-follow ${followPlayback?'checked':''}>跟随播放</label>${btn('重新识别','recognize','subtle small-button',busy()?'disabled':'')}</div><div class="scene-cue-head"><span>序号</span><span>开始 → 结束</span><span>字幕内容</span><span>试听</span></div><div class="scene-cues" tabindex="0" aria-label="字幕列表">${renderCueRows()}</div></div></div><div class="scene-footer">${btn('返回素材','step-import','subtle small-button')}${btn(state.scenario==='subtitles'?'下一步：导出字幕':'下一步：翻译校对','confirm-source','primary',busy()?'disabled':'')}</div>`;
+    return html`<div class="scene-review-grid ${state.project.media.has_video?'has-video':'audio-only'}"><div class="scene-review-media">${mediaView()}${renderTaskMessage()}</div><div class="scene-review-editor"><div class="scene-review-toolbar">${renderSearch()}${btn('批量校正','correct-source','secondary small-button',busy()?'disabled':'')}<span class="muted small" data-scene-count>${state.filter?`${visibleSegments().length} / `:''}${segments().length} 句</span><label class="scene-follow"><input type="checkbox" data-scene-follow ${followPlayback?'checked':''}>跟随播放</label>${btn('重新识别','recognize','subtle small-button',busy()?'disabled':'')}</div><div class="scene-cue-head"><span>序号</span><span>开始 → 结束</span><span>字幕内容</span><span>试听</span></div><div class="scene-cues" tabindex="0" aria-label="字幕列表">${renderCueRows()}</div></div></div><div class="scene-footer">${btn('返回素材','step-import','subtle small-button')}${btn(state.scenario==='subtitles'?'下一步：导出字幕':'下一步：翻译校对','confirm-source','primary',busy()?'disabled':'')}</div>`;
   }
   function renderSearch(){return html`<input type="search" class="scene-search" data-scene-search value="${escape(state.filter)}" placeholder="搜索字幕内容" aria-label="搜索字幕内容">`;}
   function visibleSegments(){const q=state.filter.toLowerCase();return segments().map((s,i)=>({s,i})).filter(({s})=>!q||`${s.text} ${s.translation||''}`.toLowerCase().includes(q));}
@@ -311,13 +405,13 @@ export function createScenarioStudio({root,api,showToast,navigate,plainMessage=v
   async function capabilities(){const seq=++capabilityGeneration,p=state.project;const [data,references]=await Promise.all([api(route(`/capabilities?source_language=${encodeURIComponent(p?.source_language||state.source_language||'auto')}&target_language=${encodeURIComponent(p?.target_language||state.target_language||'en')}`)),api('/voices')]);if(seq!==capabilityGeneration)return false;state.capabilities=data;state.referenceVoices=references.voices||[];return true;}
   function acceptProject(project){state.project=project.project||project;state.resumeId=null;state.dirty=false;try{localStorage.setItem('audiocpp.scenario.project',state.project.id);}catch{}rememberPreferences();return state.project;}
   async function loadProject(id,restoreScenario=false){clearTimeout(timer);state.job=null;acceptProject(await api(route(`/projects/${encodeURIComponent(id)}`)));state.media=null;state.subtitle=null;state.step=segments().length?'review':'import';if(restoreScenario)state.scenario=state.project.scenario==='dubbing'?'dubbing':'subtitles';await capabilities();state.tts_user_choice=!!state.project.tts_model&&state.project.tts_model!==state.capabilities.recommended_tts?.id;if(state.project.job_id){const job=await api(route(`/jobs/${encodeURIComponent(state.project.job_id)}`));state.job={...job,synchronized:terminal(job.status)};if(!terminal(job.status))schedulePoll();}render();if(restoreScenario)await navigate(`scenarios/${state.scenario==='dubbing'?'video-dubbing':'subtitles'}`);}
-  function patchBody(){const p=state.project;return {revision:p.revision,name:p.name,scenario:state.scenario,source_language:p.source_language||'auto',target_language:p.target_language||'en',asr_model:selectedModel('asr'),tts_model:selectedModel('tts'),tts_voice:p.tts_voice||'',...(p.tts_reference_mode?{tts_reference_mode:p.tts_reference_mode}:{}),tts_reference_text:p.tts_reference_text||'',has_background:p.has_background??true,video_follows_audio:videoFollowsAudio(),...(segments().length?{segments:segments()}:{}),confirmed_source:!!p.confirmed_source,confirmed_translation:!!p.confirmed_translation,confirmed_audio:!!p.confirmed_audio,mix:p.mix||{},options:p.options||{}};}
+  function patchBody(){const p=state.project;return {revision:p.revision,name:p.name,scenario:state.scenario,source_language:sourceLanguage(),target_language:p.target_language||'en',asr_model:selectedModel('asr'),tts_model:selectedModel('tts'),tts_voice:p.tts_voice||'',...(p.tts_reference_mode?{tts_reference_mode:p.tts_reference_mode}:{}),tts_reference_text:p.tts_reference_text||'',has_background:separateBackground(),video_follows_audio:videoFollowsAudio(),...(segments().length?{segments:segments()}:{}),confirmed_source:!!p.confirmed_source,confirmed_translation:!!p.confirmed_translation,confirmed_audio:!!p.confirmed_audio,mix:p.mix||{},options:p.options||{}};}
   async function save(extra={}){clearTimeout(saveTimer);saveChain=saveChain.catch(()=>{}).then(async()=>{const current=state.project;if(!current)return;const version=editVersion,result=await api(projectRoute(),{method:'PATCH',body:{...patchBody(),...extra}}),p=result.project||result;if(state.project!==current)return p;if(version===editVersion)acceptProject(p);else current.revision=p.revision;return p;});return saveChain;}
   async function ensureProject(file){
     if(state.project&&!file){if(state.dirty)await save();return;}
     const media=file||state.media;if(!media)throw new Error('请先选择音频或视频文件。');
     if(state.project&&state.dirty)await save();
-    const previous=state.project||await savedProject(),settings={source_language:'auto',target_language:'en',tts_voice:'',has_background:true,video_follows_audio:true,...rememberPreferences(),asr_model:selectedModel('asr'),tts_model:selectedModel('tts')};delete settings.tts_user_choice;
+    const previous=state.project||await savedProject(),settings={target_language:'en',tts_voice:'',has_background:separateBackground(),video_follows_audio:true,...rememberPreferences(),source_language:sourceLanguage(),asr_model:selectedModel('asr'),tts_model:selectedModel('tts')};delete settings.tts_user_choice;
     state.operation='准备上传素材';state.operationProgress=null;render();const form=new FormData();form.append('file',media);if(originalPath(media))form.append('source_path',originalPath(media));if(!state.project&&state.subtitle)form.append('subtitle',state.subtitle);form.append('scenario',state.scenario);form.append('name',media.name.replace(/\.[^.]+$/,''));
     if(previous){form.append('replace_id',previous.id);form.append('replace_revision',previous.revision);}
     releasePlayback();
@@ -335,6 +429,7 @@ export function createScenarioStudio({root,api,showToast,navigate,plainMessage=v
   function validateSource(){const list=segments();if(!list.length)throw new Error('字幕为空，请先识别或导入字幕。');let end=0;for(let i=0;i<list.length;i++){const s=list[i];if(!s.text?.trim())throw new Error(`第 ${i+1} 句字幕为空。`);if(!Number.isFinite(s.start)||!Number.isFinite(s.end)||s.start<0||s.end<=s.start)throw new Error(`第 ${i+1} 句时间无效。`);if(s.start<end-.001)throw new Error(`第 ${i+1} 句与上一句时间重叠，请校对时间。`);end=s.end;}}
   async function run(fn){if(state.busy)return;clearTimeout(saveTimer);state.busy=true;state.operation='准备任务';state.operationProgress=null;state.error='';render();try{await saveChain.catch(()=>{});await fn();}catch(e){error(e.message);}finally{state.busy=false;state.operationProgress=null;render();scheduleSave();}}
   async function handle(actionName,control){
+    if(actionName==='correct-source'){openCorrection();return;}
     if(actionName.startsWith('step-')){state.step=actionName.slice(5);state.filter='';render();return;}
     if(actionName==='back'){await navigate('scenarios');return;}
     if(actionName==='llm'){state.llmOpen=!state.llmOpen;render();return;}
@@ -382,6 +477,15 @@ export function createScenarioStudio({root,api,showToast,navigate,plainMessage=v
   function invalidate(kind,s){const p=state.project;if(!p)return;if(kind==='source'||kind==='timing'){p.confirmed_source=false;p.confirmed_translation=false;if(kind==='source'&&s){if(s.translation)s.translation_stale=true;if(s.audio)s.audio_stale=true;}}if(kind==='translation'){p.confirmed_translation=false;if(s?.audio)s.audio_stale=true;}p.confirmed_audio=false;p.preview=null;p.output_timeline=null;p.exports=[];}
   async function updateRecommendation(project,key,value){state.busy=true;state.operation='更新模型推荐';render();try{if(!await capabilities())return;if(key==='target_language'){const target=project||state,model=state.capabilities.tts_models?.find(m=>m.id===target.tts_model);if(!state.tts_user_choice||!supportsLanguage(model,value)){target.tts_model=state.capabilities.recommended_tts?.id||'';if(project)project.tts_voice='';state.tts_user_choice=false;}}}finally{state.busy=false;state.operationProgress=null;render();scheduleSave();}}
   async function updateField(input){const key=input.dataset.sceneField,value=input.type==='checkbox'?input.checked:input.type==='range'?Number(input.value):input.value,p=state.project;
+    if(key==='asr_model'){
+      const target=p||state;
+      target.asr_model=value;
+      target.source_language=sourceLanguage();
+      if(p)markDirty();
+      rememberPreferences();
+      await updateRecommendation(p,'source_language',target.source_language);
+      return;
+    }
     if(!p){state[key]=value;if(key==='tts_model')state.tts_user_choice=true;if(key==='target_language'||key==='source_language')await updateRecommendation(null,key,value);rememberPreferences();return;}
     if(key==='tts_reference_library'){await run(async()=>{if(state.dirty)await save();await save(value==='__original__'?{tts_reference_mode:'original',confirmed_audio:false}:{tts_reference_mode:value?'library':'none',tts_reference_library:value,confirmed_audio:false});});return;}
     if(key==='video_follows_audio'){await run(async()=>{if(state.dirty)await save();acceptProject(await api(projectRoute(),{method:'PATCH',body:{revision:state.project.revision,video_follows_audio:value}}));activeAudio?.pause();});return;}

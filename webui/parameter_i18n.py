@@ -3,6 +3,73 @@ import re
 
 # Exact meanings take precedence over compositional runtime-memory labels.
 LABELS = dict(line.split('=', 1) for line in '''
+acoustic_guidance_scale=声学引导强度
+audio_guidance_scale=音频引导强度
+audio_roles=音频角色
+code_predictor_backend=码本预测器后端
+codec_fused_snake=融合 Snake 激活运算
+codec_overlap=编解码重叠量
+codec_window_frames=编解码窗口帧数
+context_size=上下文长度
+continuation_audio=续写音频
+continuation_text=续写原文
+cpu_expert_mmap=CPU 专家权重内存映射
+criteria=判断标准
+decision_type=判定类型
+duration_limit_sec=时长上限（秒）
+encoder_kernels=编码器计算内核
+eop_bias=段末标记偏置
+generate_score=生成乐谱
+hard_reset_chunks=强制重置间隔（块）
+incremental_streaming=增量流式生成
+long_form_strategy=长音频处理方式
+loop_depth=循环层数
+lora_id=LoRA 标识
+lora_max_rank=LoRA 最大秩
+lora_root=LoRA 目录
+lyrics_guidance_scale=歌词引导强度
+max_segment_duration_sec=分段最长时长（秒）
+mem_saver_level=显存节省等级
+mog_guidance_scale=混合高斯特征引导强度
+normalize_reference=参考录音归一化
+pad_final_chunk=补齐最后一块
+pauses=按停顿标记合成
+playing=助手正在播放
+pre_encode_block_frames=预编码块帧数
+preroll_chunks=预热静音块数
+question=问题
+question_id=问题编号
+reference_latents_file=参考音频潜变量文件
+reply_spans=助手播放时间段
+retry_on_token_limit=达到生成上限时重试
+return_speaker_embeddings=输出说话人特征
+role_guidance_scale=角色引导强度
+score_values=候选分值
+segmentation=分段策略
+semantic_codes=语义编码
+semantic_codes_file=语义编码文件
+soft_reset_chunks=静音时重置间隔（块）
+solver=求解器
+speak_first=主动开口
+speaker_labels=标记说话人
+stage_release=分阶段释放内存
+steps=步数
+streaming_partial_interval_sec=流式中间结果间隔（秒）
+style_rvq_levels=风格残差量化层数
+tag_guidance_min_t=标签引导起始时间
+tag_guidance_scale=标签引导强度
+target_role=目标声部
+text_conditioning_mode=文本输入方式
+text_normalization_language=文本归一化语言
+transcript_mode=转写模式
+trim_tail_noise=裁去末尾噪声
+vad_speech_recovery=补识别语音空段
+vae_direct_output_conv=直接计算 VAE 输出卷积
+vae_encode_tile_frames=VAE 分块编码帧数
+vae_encode_tile_overlap_frames=VAE 分块重叠帧数
+vae_implicit_gemm=VAE 隐式矩阵乘法
+validate_audio_output=校验音频输出
+word_end_strategy=词尾时间判定方式
 temperature=采样温度
 top_k=候选数量
 top_p=累积概率采样
@@ -571,6 +638,11 @@ def option_label(name):
 
 
 HELP = {
+    'encoder_kernels': '选择编码器的计算实现。优先使用自动模式，兼容性排查时可改用通用计算图。',
+    'vad_speech_recovery': '在语音检测标出的说话时段里，尝试再次识别连续缺字的部分。',
+    'word_end_strategy': '可按最后一个词元或下一个词的起点确定词尾，影响停顿是否计入字幕时长。',
+    'reply_spans': '用秒数填写播放区间，例如 [[2.0, 5.5]]。',
+    'text_conditioning_mode': '控制克隆模式下整段预填文本还是逐步输入文本。',
     'temperature': '控制采样随机性，保留该模型的默认值可复现原有设置。',
     'top_k': '限制采样候选数量；是否支持 0 由该模型决定。',
     'top_p': '按累计概率保留采样候选。',

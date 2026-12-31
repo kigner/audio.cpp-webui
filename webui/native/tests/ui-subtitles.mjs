@@ -24,7 +24,7 @@ const browser = await chromium.launch({ channel: process.env.UI_BROWSER_CHANNEL 
 async function generate(id, configure = async () => {}, inspect = async () => {}) {
   const model = models.find(entry => entry.id === id);
   assert.ok(model, id);
-  const page = await browser.newPage();
+  const page = await browser.newPage({ locale: 'en-US' });
   page.setDefaultTimeout(10000);
   let options;
   try {

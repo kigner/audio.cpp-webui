@@ -19,7 +19,7 @@ TASKS = {
     "vc": ("声音转换", ("vc", "svc")),
     "processing": ("音频处理", ("s2s",)),
     "separation": ("音源分离", ("sep",)),
-    "analysis": ("音频分析", ("vad", "diar", "align", "midi", "turn", "cls", "wake")),
+    "analysis": ("音频分析", ("vad", "diar", "align", "midi", "turn", "cls", "wake", "spk")),
     "design": ("声音设计", ("vdes",)),
 }
 
@@ -271,7 +271,7 @@ def public_model(backend, entry):
         "size_estimate_gb": info.get('size_estimate_gb'), "size_kind": info.get('size_kind'),
         "size_note": info.get('size_note', ''), "sources": info.get('sources', []),
         "original_sources": info.get('original_sources', []),
-        "info_checked_at": MODEL_INFO['checked_at'] if info else None,
+        "info_checked_at": info.get('checked_at', MODEL_INFO['checked_at']) if info else None,
         "missing": entry.get("missing_files", []),
         "description": info.get('description') or profile.get("input_hint", ""),
         "download_id": entry.get("download_id"), "source": f"https://huggingface.co/{repo}" if repo else "",
@@ -493,6 +493,8 @@ def parameter_applies(entry, name):
 
 
 def model_languages(entry, spec, profile, parameters):
+    if entry.get("languages"):
+        return entry["languages"]
     if entry['family'] == 'omnivoice':
         return OMNIVOICE_LANGUAGES
     mapping = profile.get('lang_map', {})

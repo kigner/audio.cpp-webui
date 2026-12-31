@@ -58,6 +58,7 @@ async function createConfiguredPage(options = {}) {
 
   const errors = [];
   const context = await browser.newContext({
+    locale: 'en-US',
     viewport,
     acceptDownloads: true
   });

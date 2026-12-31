@@ -9,11 +9,11 @@
 <p align="center"><strong>你的本地声音工作室</strong><br />语音合成 · 语音识别 · 音乐与音效 · 实时语音 · 视频翻译配音</p>
 
 > [!IMPORTANT]
-> **0.7.7 已发布**
+> **0.7.8 已发布**
 >
-> 合并上游 audio.cpp v0.9.4–v0.9.7 后端，升级 CPU / CUDA / Vulkan 运行时；模型中心扩展到 **158 个家族 / 227 个条目**：新增 Nemotron 3.5 Transcribe 30B（说话人分离，可磁盘卸载专家）、M5-TTS（普通话/粤语/四川话克隆，流式）、ZONOS2 / ZONOS3-Mini（九语言克隆，44.1 kHz 流式）、SoulX-Singer（歌声合成/转换）、Real-time RE-USE 与 Voice Isolator（实时增强/人声隔离）等 30 个条目；IndexTTS2 新增分段流式。
+> 后端和原生 WebUI 同步到 [audio.cpp 6c13bcf2](https://github.com/0xShug0/audio.cpp/commit/6c13bcf2e8a4a254628cfe851fc9b3bedb7c0df6)。独立工作台的模型中心现有 **186 个模型家族、274 个条目**。新增 TinyASR，可用约 55 MB 的中文包在 CPU 上离线生成字幕，逐条预览并批量修正专有名词，校对后可直接继续视频译配。
 >
-> **[查看 0.7.7 发布页](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7)。** 已安装 0.7.0 及以上整合包的用户，关闭程序后运行 **`update.bat`**。更新会保留模型、音色、生成结果和个人配置。首次使用或从 0.6.x 及更早版本升级，请下载 [Windows 完整版整合包](https://huggingface.co/kigner/audio.cpp-webui/resolve/main/Aixora-Studio.zip)。
+> **[查看 0.7.8 发布页](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.8)。** 已安装 0.7.0 及以上整合包的用户，关闭程序后运行 **`update.bat`**。更新会保留模型、音色、生成结果和个人配置。首次使用或从 0.6.x 及更早版本升级，请下载 [Windows 完整版整合包](https://huggingface.co/kigner/audio.cpp-webui/resolve/main/Aixora-Studio.zip)。
 
 <p align="center">
   <a href="webui/README.zh.md">中文使用说明</a> ·
@@ -185,9 +185,19 @@ AUDIOCPP_BACKEND=cpu ./venv/bin/python webui/webui.py
 
 ## 模型支持
 
-Aixora Audio 的模型中心提供 **158 个模型家族、227 个模型条目**，本轮合并上游 audio.cpp v0.9.4–v0.9.7 后**新增 30 个条目**。条目区分模型版本和任务，同一家族可出现在多个用途分类中。选择模型后，可以在界面中查看语言、参考输入和参数。
+本版新增 **28 个模型家族、47 个条目**，共 **186 个家族、274 个条目**。同一模型的不同语言包、版本或任务可以分别列出。CPU、CUDA、Vulkan 可用的功能和硬件需求取决于各模型。
 
-### 本轮新增与扩展模型（合并上游 v0.9.4–v0.9.7）
+### 0.7.8 新增与扩展
+
+1. 在「模型中心」搜索 `TinyASR`，下载「TinyASR · 中文」或所需语言包。工作台提供 12 个 Q4_0 包，共覆盖 23 种语言。中文包为 54,968,032 字节，默认使用 CPU。整合包不含 TinyASR 权重，首次下载需要联网。
+2. 打开「自动字幕与校对」，导入录音或视频，选择对应的识别模型和源语言。多语言包要选定录音语言。纯口播可取消「分离背景音乐」，点击「开始识别」。TinyASR 自带时间戳，中文有时会把整句合成一个时间段，校对时请留意断句。
+3. 用「批量校正原文」查找重复的错词，预览并勾选需要替换的字幕。应用后保留原时间轴，修改过的句子需要重新确认译文和配音。可导出 SRT / VTT，或点「继续视频译配」复用校对结果。翻译需要配置兼容接口，配音需要另行准备语音模型。
+
+另有 Cohere ASR2 识别与对齐、DBS 分离、Earshot 2.0 语音活动检测、WeSpeaker 和 ReDimNet 说话人特征提取、ZONOS3-Small 等入口。更新 7 个模型家族的流式语音输出支持。部分模型需要按界面提示手动准备权重。工作台界面提供中文和英文，原生 WebUI 使用单独的模型目录配置。
+
+[原始 TinyASR 模型](https://huggingface.co/TelegramMessenger/TinyASR) · [工作台使用的 GGUF 文件和许可说明](https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992)
+
+### 0.7.7 新增与扩展模型（合并上游 v0.9.4–v0.9.7）
 
 | 模型 / 版本 | 功能 | 获取与使用方式 |
 |---|---|---|

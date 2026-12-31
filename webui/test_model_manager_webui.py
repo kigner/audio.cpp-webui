@@ -127,6 +127,14 @@ class InstallPlacementTests(unittest.TestCase):
         self._install(package)
         self.assertTrue(os.path.isfile(os.path.join(self.root, "Demo-GGUF", "config.json")))
 
+    def test_independent_gguf_variants_keep_their_siblings(self):
+        for family in ("beat_this", "dbs"):
+            for variant in ("a", "b"):
+                name = f"{family}-{variant}.gguf"
+                self._install(_package(family=family, id=name[:-5], files=("Demo-GGUF/" + name,)))
+            for variant in ("a", "b"):
+                self.assertTrue((Path(self.root) / "Demo-GGUF" / f"{family}-{variant}.gguf").is_file())
+
     def test_existing_target_requires_overwrite(self):
         os.makedirs(os.path.join(self.root, "Demo-GGUF"))
         with self.assertRaises(mmw.ManagerError):

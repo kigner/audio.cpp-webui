@@ -36,6 +36,7 @@ _LOADER_CALL_RE = re.compile(r"\bmake_([a-z0-9_]+)_loader(?:\s*\(\s*\))?")
 # Families the server registers but the WebUI deliberately does not surface,
 # with the reason. Keep this empty unless there is one.
 UNLISTED_FAMILIES: dict[str, str] = {
+    "yingmusic_singer_plus": "Requires both melody vocals and a second reference recording with its transcript. Available in native UI and CLI.",
     "liveavatar": "Image-conditioned raw video generation needs a separate video UI; use the CLI.",
     "latentsync": "Video lip synchronisation needs video inputs and output handling; use the native UI or CLI.",
     # 视频/肖像类走原生 UI 或 CLI；underdog_bark3 本地已用 parakeet_tdt 转换 GGUF 条目提供。

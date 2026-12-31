@@ -9,11 +9,11 @@
 <p align="center"><strong>Your local audio studio</strong><br />Speech synthesis · Speech recognition · Music and sound effects · Realtime voice · Video translation and dubbing</p>
 
 > [!IMPORTANT]
-> **Version 0.7.7 is available**
+> **Version 0.7.8 is available**
 >
-> Upstream audio.cpp v0.9.4–v0.9.7 merged with refreshed CPU / CUDA / Vulkan runtimes; Model center grows to **158 families / 227 entries**: Nemotron 3.5 Transcribe 30B (diarization, disk-offloadable experts), M5-TTS (Mandarin/Cantonese/Sichuanese cloning, streaming), ZONOS2 / ZONOS3-Mini (nine-language cloning, 44.1 kHz streaming), SoulX-Singer (singing synthesis/conversion), Real-time RE-USE and Voice Isolator, plus 30 entries in total; IndexTTS2 gains segment streaming.
+> The backend and native WebUI now track [audio.cpp 6c13bcf2](https://github.com/0xShug0/audio.cpp/commit/6c13bcf2e8a4a254628cfe851fc9b3bedb7c0df6). The independent workbench lists **186 families and 274 entries**. TinyASR turns speech into timed subtitles offline on CPU. The Chinese pack is about 55 MB. Preview term corrections, select matching cues and reuse reviewed captions for dubbing.
 >
-> **[View the 0.7.7 release](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.7).** If you have version 0.7.0 or later, close the app and run **`update.bat`**. The updater preserves your models, voices, outputs and personal settings. For a first installation or an upgrade from 0.6.x or earlier, download the [complete Windows portable package](https://huggingface.co/kigner/audio.cpp-webui/resolve/main/Aixora-Studio.zip).
+> **[View the 0.7.8 release](https://github.com/kigner/audio.cpp-webui/releases/tag/v0.7.8).** If you have version 0.7.0 or later, close the app and run **`update.bat`**. The updater preserves your models, voices, outputs and personal settings. For a first installation or an upgrade from 0.6.x or earlier, download the [complete Windows portable package](https://huggingface.co/kigner/audio.cpp-webui/resolve/main/Aixora-Studio.zip).
 
 <p align="center">
   <a href="webui/README.md">User guide</a> ·
@@ -185,9 +185,19 @@ Replace `cpu` in the last line if you built a CUDA or Vulkan backend. Open the w
 
 ## Model support
 
-Aixora Audio includes **158 model families and 227 model entries** in Model center, with **30 entries added in this round** after merging upstream audio.cpp v0.9.4–v0.9.7. Entries distinguish model variants and tasks; a family can appear in more than one category. Select a model in the interface to see its languages, reference inputs and parameters.
+This release adds **28 families and 47 entries**, bringing the total to **186 families and 274 entries**. Entries can represent different language packs, variants or tasks. Backend support and hardware requirements vary by model.
 
-### New and expanded models in this round (upstream v0.9.4–v0.9.7 merge)
+### New in 0.7.8
+
+1. Search for `TinyASR` in Models. Download **TinyASR · ZH** for Chinese or choose another language pack. The workbench offers 12 Q4_0 packs covering 23 languages. The Chinese file is 54,968,032 bytes and runs on CPU by default. TinyASR weights download separately and require internet access the first time.
+2. Open **Subtitles**, import a recording or video, choose the matching model and select the source language. Multilingual packs need a specific language. For speech alone leave **Separate Background Music** off, then click **Transcribe**. TinyASR supplies timestamps. Check Chinese cue boundaries because a single timing entry can cover a whole sentence.
+3. Use **Find and replace in source subtitles** to preview and select the cues you want to change. Timing stays intact. Review the translation and regenerate affected speech after editing. Export SRT / VTT or click **Continue to Dubbing**. Translation requires a configured compatible endpoint and dubbing needs a separate speech model.
+
+Other additions include Cohere ASR2 transcription and alignment, DBS separation, Earshot 2.0 voice activity detection, WeSpeaker and ReDimNet speaker embeddings, and ZONOS3-Small. Streaming speech output was updated for seven families. Some entries need manual weight installation. The workbench interface supports Chinese and English. The native WebUI keeps its own catalog.
+
+[Original TinyASR models](https://huggingface.co/TelegramMessenger/TinyASR) · [GGUF files and license used by the workbench](https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992)
+
+### Model additions in 0.7.7 (upstream v0.9.4–v0.9.7)
 
 | Model / variants | Functions | Availability and usage |
 |---|---|---|

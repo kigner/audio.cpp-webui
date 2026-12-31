@@ -204,8 +204,10 @@ function Get-AppInputs {
         tools/gguf/phonon2_asr_convert.py `
         tools/gguf/underdog_bark3 `
         assets/model_manager `
+        assets/pipeline/*.json `
         assets/framework/models/marblenet_vad `
         assets/framework/models/earshot_vad `
+        assets/framework/models/earshot2_vad `
         assets/framework/models/silero_vad `
         model_specs)
     } finally {
@@ -240,8 +242,10 @@ function Get-AppInputs {
                   ) -or
                   $normalized.StartsWith("tools/gguf/underdog_bark3/") -or
                   $normalized.StartsWith("assets/model_manager/") -or
+                  $normalized -match '^assets/pipeline/[^/]+\.json$' -or
                   $normalized.StartsWith("assets/framework/models/marblenet_vad/") -or
                   $normalized.StartsWith("assets/framework/models/earshot_vad/") -or
+                  $normalized.StartsWith("assets/framework/models/earshot2_vad/") -or
                   $normalized.StartsWith("assets/framework/models/silero_vad/") -or
                   $normalized.StartsWith("model_specs/")) {
             $include = $true

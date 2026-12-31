@@ -354,6 +354,25 @@ class UpstreamWebUIContractTests(unittest.TestCase):
         return {"id": identifier, "payload": base64.b64encode(text.encode()).decode(),
                 "meta": {"extension": extension}}
 
+    def test_speaker_embedding_shows_the_actual_dimension_and_keeps_the_vector(self):
+        for model, dim in (("wespeaker", 256), ("redimnet", 192)):
+            artifact = self.artifact("speaker_embedding", "a" * (4 * dim), "f32")
+            artifact["kind"] = "speaker_embedding"
+            artifact["meta"]["embedding_dim"] = str(dim)
+            with mock.patch.object(app, "_run_task", return_value={"artifacts": [artifact]}):
+                text, raw, files, message = app.do_analyze_with_files(model, "speech.wav", "", "")
+            self.assertIn(str(dim), text)
+            self.assertEqual(Path(files[0]).stat().st_size, 4 * dim)
+            self.assertEqual(Path(files[0]).suffix, ".f32")
+            self.assertNotIn(artifact["payload"], Path(raw).read_text("utf8"))
+            self.assertIn("✅", message)
+
+    def test_speaker_embedding_requires_an_actual_vector(self):
+        with mock.patch.object(app, "_run_task", return_value={"artifacts": []}):
+            _text, _raw, files, message = app.do_analyze_with_files("wespeaker", "speech.wav", "", "")
+        self.assertFalse(files)
+        self.assertIn("未收到说话人特征文件", message)
+
     def test_sheetsage_keeps_abc_text_and_all_artifacts(self):
         result = {"text": "X:1\nK:C\nCDEF|", "artifacts": [
             self.artifact("score", "X:1\nK:C\nCDEF|", "abc"),

@@ -2003,6 +2003,354 @@
       "size_bytes": 552696704,
       "size_kind": "published_files",
       "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。"
+    },
+    "tinyasr-zh": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别中文。已固定识别语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_zh_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 54968032,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-en-ru-uk": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别英语 / 俄语 / 乌克兰语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_en_ru_uk_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 42735040,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-ar": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别阿拉伯语。已固定识别语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_ar_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 52739904,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-en-es-it-pt": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别英语 / 西班牙语 / 意大利语 / 葡萄牙语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_en_es_it_pt_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 41330560,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-en-fa": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别英语 / 波斯语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_en_fa_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 38902272,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-en-km": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别英语 / 高棉语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_en_km_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 38901408,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-fr-de": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别法语 / 德语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_fr_de_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 41426176,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-hi-mr-ur": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别印地语 / 马拉地语 / 乌尔都语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_hi_mr_ur_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 47654208,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-id-ms": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别印度尼西亚语 / 马来语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_id_ms_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 41434144,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-pl-cs-sk": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别波兰语 / 捷克语 / 斯洛伐克语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_pl_cs_sk_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 44258432,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-tr-az": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别土耳其语 / 阿塞拜疆语。请指定录音中的语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_tr_az_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 41433760,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
+    },
+    "tinyasr-uz": {
+      "checked_at": "2026-12-31",
+      "memory_device": "ram",
+      "description": "使用这款语言包识别乌兹别克语。已固定识别语言。离线识别，支持标点和词级时间戳。",
+      "package_ids": [
+        "tinyasr_uz_q4_0"
+      ],
+      "sources": [
+        {
+          "label": "amx-community/TinyASR-GGUF",
+          "url": "https://huggingface.co/amx-community/TinyASR-GGUF/tree/56a6230b4e486b5cd00caff028644a8051bc3992",
+          "revision": "56a6230b4e486b5cd00caff028644a8051bc3992"
+        }
+      ],
+      "original_sources": [
+        {
+          "label": "TelegramMessenger/TinyASR",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        }
+      ],
+      "size_bytes": 43682912,
+      "size_kind": "published_files",
+      "size_note": "按所选包的发布文件元数据核算，包含必要组件并去重；不含其他精度或可选包。",
+      "memory_range_gb": [
+        0.25,
+        0.5
+      ],
+      "memory_basis": "按 Windows CPU、4 线程、12.3 秒录音的单进程峰值留出余量。仅估算识别进程，长音频和并发任务需要更多内存。"
     }
   }
 }

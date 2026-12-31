@@ -38,6 +38,13 @@ For voice cloning, provide a clear reference recording. If a reference transcrip
 
 **Installed** means the model files have been downloaded; **loaded** means the model is ready to run. **Unload model** frees memory and VRAM. **Delete model files** frees disk space. You can resume interrupted downloads in the model center.
 
+## Caption speech with TinyASR
+
+1. Search **Models** for `TinyASR`. Download **TinyASR · ZH** for Chinese (about 55 MB) or the pack for your source language. Recognition runs offline on CPU after download. The 12 Q4_0 packs cover 23 languages. Choose the interface language separately in Settings.
+2. Open **Apps → Subtitles**, import audio or video, choose a TinyASR model and specify the language. Leave **Separate Background Music** off for speech alone. Separation requires an installed separation model.
+3. Click **Transcribe** and listen back. TinyASR supplies timestamps. A Chinese timing entry may span a whole sentence. For repeated errors, open **Find and replace in source subtitles**, review the matches and select the cues to change. Matching is case sensitive and stays within a cue.
+4. Export SRT or VTT. **Continue to Dubbing** reuses your captions and timing. Translation requires a compatible service, and voice generation requires a speech model. After changing source text, review affected translations and regenerate their speech.
+
 ## Realtime conversation
 
 1. Open **Scenarios → Realtime conversation**.

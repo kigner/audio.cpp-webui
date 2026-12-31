@@ -14,7 +14,7 @@ const browser = await chromium.launch({ channel: process.env.UI_BROWSER_CHANNEL 
 async function check(id, enabled = true) {
   const model = models.find(entry => entry.id === id);
   assert.ok(model, id);
-  const page = await browser.newPage();
+  const page = await browser.newPage({ locale: 'en-US' });
   page.setDefaultTimeout(5000);
   try {
     let probed = false;

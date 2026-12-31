@@ -19,7 +19,7 @@ except ImportError:
 def language_contract(entry, spec):
     """Only offer language conditioning the model's request contract supports."""
     option = next((p for p in spec.get("options", {}).get("request", []) if p["name"] == "language"), None)
-    supported = spec.get("languages", [])
+    supported = entry.get("languages") or spec.get("languages", [])
     if option is None or entry["family"] in ASR_HIDDEN_LANGUAGE:
         return {"languages": [""], "language_default": "", "language_fixed": True,
                 "supported_languages": supported}

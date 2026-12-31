@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -17,8 +18,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request
 
-from download_routes import (bind_resume_identity, clear_resume_identity,
-                             route_failed, route_label, save_resume_identity, urlopen)
+try:
+    from .download_routes import (bind_resume_identity, clear_resume_identity,
+                                  route_failed, route_label, save_resume_identity, urlopen)
+except ImportError:
+    from download_routes import (bind_resume_identity, clear_resume_identity,
+                                 route_failed, route_label, save_resume_identity, urlopen)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -130,9 +135,21 @@ def stripped_path(remote_path: str, strip_prefix: str) -> Path:
     return validate_relative_path(result, "local file path")
 
 
+def independent_gguf(family, files):
+    """Return a pack's file name if its variants share one install directory."""
+    if family not in {"tinyasr", "beat_this", "dbs"} or len(files) != 1:
+        return None
+    name = Path(files[0])
+    return name.name if name.suffix.lower() == ".gguf" else None
+
+
 def package_staging_paths(package: PackageRecord, models_root: Path) -> tuple[Path, Path]:
     """Stable staging and lock paths for the package's final install target."""
     target_dir = validate_relative_path(package.target_directory, "target_directory")
+    # Track progress, resumable bytes and locks per independent variant.
+    name = independent_gguf(package.family, package.files)
+    if name:
+        target_dir /= name
     staging_root = models_root / STAGING_ROOT_NAME
     staging = staging_root / target_dir
     lock = staging_root / ".locks" / target_dir.parent / f"{target_dir.name}.lock"
@@ -184,7 +201,7 @@ def _planned_bytes(path: Path, package: PackageRecord) -> int:
 
 def _legacy_staging_candidates(models_root: Path, package: PackageRecord) -> list[Path]:
     """Find staging directories created by the pre-v0.6 random-name workflow."""
-    if not models_root.is_dir():
+    if independent_gguf(package.family, package.files) or not models_root.is_dir():
         return []
     safe_target = package.target_directory.replace("/", "_").replace("\\", "_")
     prefix = f".{safe_target}."
@@ -499,6 +516,10 @@ def install_package(package: PackageRecord, args: argparse.Namespace) -> None:
     final_dir = models_root / target_dir
     plan = [(remote, final_dir / stripped_path(remote, package.strip_prefix)) for remote in package.files]
 
+    # Independent GGUF packs can share a directory (e.g. TinyASR languages).
+    # Commit just the selected file on the same volume, preserving siblings.
+    single_gguf = (len(plan) == 1 and plan[0][1].suffix.lower() == ".gguf"
+                   and plan[0][1].parent == final_dir)
     print(f"selected {package.id} ({package.family})")
     print(f"repo {package.download['repo']}@{package.download.get('revision', 'main')}")
     print(f"target {final_dir}")
@@ -518,8 +539,11 @@ def install_package(package: PackageRecord, args: argparse.Namespace) -> None:
     models_root.mkdir(parents=True, exist_ok=True)
     _staging, lock_path = package_staging_paths(package, models_root)
     with package_install_lock(lock_path, package.id), install_control(getattr(args, "control_file", None)):
-        if final_dir.exists() and not args.overwrite:
-            raise ManagerError(f"target already exists: {final_dir} (use --overwrite)")
+        # A sibling may be present on the first install without --overwrite.
+        shared = single_gguf and independent_gguf(package.family, package.files)
+        target = plan[0][1] if shared else final_dir
+        if target.exists() and not args.overwrite:
+            raise ManagerError(f"target already exists: {target} (use --overwrite)")
         staging = prepare_staging(package, models_root)
         try:
             for remote, output in plan:
@@ -530,10 +554,25 @@ def install_package(package: PackageRecord, args: argparse.Namespace) -> None:
             for _remote, output in plan:
                 clear_resume_identity(staging / output.relative_to(final_dir))
             (staging / STAGING_STATE_NAME).unlink(missing_ok=True)
-            if final_dir.exists():
-                shutil.rmtree(final_dir)
-            final_dir.parent.mkdir(parents=True, exist_ok=True)
-            staging.rename(final_dir)
+            if single_gguf:
+                output = plan[0][1]
+                final_dir.mkdir(parents=True, exist_ok=True)
+                if (final_dir.is_symlink()
+                        or getattr(final_dir.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or not final_dir.resolve().is_relative_to(models_root.resolve())
+                        or final_dir.resolve() == models_root.resolve()):
+                    raise ManagerError("refusing to install through a redirected model directory")
+                (staging / output.name).replace(output)
+                # The directory might also contain resumable metadata from an older version.
+                try:
+                    staging.rmdir()
+                except OSError:
+                    pass
+            else:
+                if final_dir.exists():
+                    shutil.rmtree(final_dir)
+                final_dir.parent.mkdir(parents=True, exist_ok=True)
+                staging.rename(final_dir)
         except Exception:
             print(f"partial download kept at {staging}", file=sys.stderr, flush=True)
             raise

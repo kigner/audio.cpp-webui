@@ -16,7 +16,7 @@ const TASKS = [
   {id:'vc',label:'声音转换',action:'开始转换',types:['vc','svc']},
   {id:'processing',label:'音频处理',action:'开始处理',types:['s2s']},
   {id:'separation',label:'音源分离',action:'开始分离',types:['sep']},
-  {id:'analysis',label:'检测与分析',action:'开始分析',types:['vad','diar','align','midi','turn','cls','wake']},
+  {id:'analysis',label:'检测与分析',action:'开始分析',types:['vad','diar','align','midi','turn','cls','wake','spk']},
   {id:'design',label:'声音设计',action:'生成声音',types:['vdes']},
 ];
 const PRIMARY_TASKS = ['tts','asr','music','vc','design'];
@@ -35,10 +35,11 @@ const TOOLS = [
   {id:'turn',task:'analysis',type:'turn',label:'说完检测',action:'开始检测',result:'检测结果',description:'判断一段语音是否已经说完',icon:'chat'},
   {id:'align',task:'analysis',type:'align',label:'字幕对齐',action:'开始对齐',result:'对齐结果',description:'为原文匹配音频时间戳',icon:'text'},
   {id:'midi',task:'analysis',type:'midi',label:'乐谱提取',action:'提取乐谱',result:'提取结果',description:'从音频提取 MIDI 或乐谱',icon:'music'},
+  {id:'spk',task:'analysis',type:'spk',label:'说话人特征',action:'提取特征',result:'提取结果',description:'提取单人录音的声纹向量',icon:'wave'},
   {id:'cls',task:'analysis',type:'cls',label:'声音分类',action:'开始分析',result:'分类结果',description:'识别录音中的声音类别',icon:'wave'},
   {id:'wake',task:'analysis',type:'wake',label:'唤醒词检测',action:'开始检测',result:'检测结果',description:'检测录音中的唤醒词或关键词',icon:'chat'},
 ];
-const TASK_NAMES = {tts:'语音合成',clon:'声音克隆',asr:'语音识别',gen:'音乐与音效',vc:'声音转换',svc:'歌声转换',s2s:'音频处理',sep:'音源分离',vad:'语音片段检测',diar:'说话人区分',align:'字幕对齐',midi:'乐谱提取',turn:'说完检测',spk:'说话人识别',cls:'声音分类',wake:'唤醒词检测',vdes:'声音设计'};
+const TASK_NAMES = {tts:'语音合成',clon:'声音克隆',asr:'语音识别',gen:'音乐与音效',vc:'声音转换',svc:'歌声转换',s2s:'音频处理',sep:'音源分离',vad:'语音片段检测',diar:'说话人区分',align:'字幕对齐',midi:'乐谱提取',turn:'说完检测',spk:'说话人特征',cls:'声音分类',wake:'唤醒词检测',vdes:'声音设计'};
 const LANGUAGE_NAMES={english:'英语',chinese:'中文',japanese:'日语',french:'法语',german:'德语',italian:'意大利语',portuguese:'葡萄牙语',spanish:'西班牙语',korean:'韩语',russian:'俄语',arabic:'阿拉伯语',hindi:'印地语',vietnamese:'越南语',cantonese:'粤语',thai:'泰语',indonesian:'印尼语',turkish:'土耳其语',dutch:'荷兰语',ukrainian:'乌克兰语',polish:'波兰语',romanian:'罗马尼亚语',greek:'希腊语',czech:'捷克语',finnish:'芬兰语',zh_anhui:'安徽方言',zh_fujian:'福建方言',zh_gansu:'甘肃方言',zh_guizhou:'贵州方言',zh_hebei:'河北方言',zh_henan:'河南方言',zh_hubei:'湖北方言',zh_hunan:'湖南方言',zh_jiangxi:'江西方言',zh_liaoning:'辽宁方言',zh_minnan:'闽南语',zh_ningxia:'宁夏方言',zh_shaanxi:'陕西方言',zh_shandong:'山东方言',zh_shanghai:'上海话',zh_shanxi:'山西方言',zh_sichuan:'四川话',zh_tianjin:'天津话',zh_wenzhou:'温州话',zh_wu:'吴语',zh_yunnan:'云南方言',auto:'自动'};
 const state = {catalog:null,task:'tts',tool:null,key:'tts',route:'tts',analysisType:'',page:'workspace',model:null,detail:null,detailSeq:0,librarySeq:0,libraryModel:null,workspaces:{},overrides:{},downloads:[],job:null,playback:null,submitting:false,jobTimer:null,voices:[],recorders:new Set(),uploading:0,runtime:null,loading:null,realtime:null};
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
@@ -413,6 +414,7 @@ function asrParameterActive(param,detail,options,inputs) {
   return (!param.modes||param.modes.includes(mode))&&Object.entries(param.requires||{}).every(([name,values])=>values.includes(value(name)))&&Object.entries(param.excludes||{}).every(([name,values])=>!values.includes(value(name)))&&(param.requires_value||[]).every(name=>!!value(name));
 }
 function asrLanguageChoices(detail) {
+  if(detail.family==='tinyasr')return languageChoices(detail.languages||[],'请选择录音语言');
   const capability=detail.asr_inputs||{},fallback=capability.language_default;
   const label=fallback&&String(fallback).toLowerCase()!=='auto'?`模型默认（${languageLabel(fallback)}）`:capability.language_auto?'自动识别':'模型默认';
   const choices=languageChoices(detail.languages||[],label);

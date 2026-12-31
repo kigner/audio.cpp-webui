@@ -299,7 +299,7 @@ async function runConfiguredScenario(context) {
 }
 
 try {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1000 } });
   await runManagedScenario(context);
   await runConfiguredScenario(context);
 } finally {

@@ -124,6 +124,32 @@ class ScenarioTests(unittest.TestCase):
                 self.assertIn(message, response.json()["detail"])
                 self.assertEqual(self.store.list()["projects"], [])
 
+    def test_tinyasr_language_and_native_word_times(self):
+        self.entries.append(dict(id="tinyasr-zh", label="TinyASR", family="tinyasr",
+                                 task="asr", languages=["zh"], installed=True))
+        self.b.MODEL_SPECS["tinyasr"] = {"capabilities": {"asr": ["word_timestamps"]}}
+        p = self.update(self.create(False), asr_model="tinyasr-zh", source_language="auto")
+        self.b.do_asr_with_details = Mock(return_value=iter([("中文", "✅", [{"result": {
+            "text": "中文", "sample_rate": 16000,
+            "words": [{"word": "中文", "start_sample": 8000, "end_sample": 24000}]}}], None)]))
+        with patch.object(scenarios.media, "extract_audio", return_value=str(self.source)), \
+                patch.object(scenarios.media, "audio_duration", return_value=8), \
+                patch.object(self.store, "align_details", side_effect=AssertionError("unexpected aligner")):
+            result = self.wait(self.submit(p, "recognize"))
+        self.assertEqual(result["status"], "done", result)
+        args = self.b.do_asr_with_details.call_args.args
+        self.assertEqual(args[2], "zh")
+        self.assertEqual(args[6], {"language": "zh", "return_timestamps": True})
+        cue = self.get(p)["segments"][0]
+        self.assertEqual((cue["text"], cue["start"], cue["end"]), ("中文", .5, 1.5))
+
+    def test_separation_preference_defaults_only_to_supported_installed_models(self):
+        self.assertFalse(self.store.capabilities()["separation_available"])
+        self.entries.append(dict(id="demucs", family="htdemucs_6stems", task="sep", installed=False))
+        self.assertFalse(self.store.capabilities()["separation_available"])
+        self.entries[-1]["installed"] = True
+        self.assertTrue(self.store.capabilities()["separation_available"])
+
     def test_empty_draft_patch_allows_first_recognition(self):
         p = self.update(self.create(False), segments=[], asr_model="crisperwhisper", source_language="zh",
                         confirmed_source=False, confirmed_translation=False, confirmed_audio=False)

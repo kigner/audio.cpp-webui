@@ -108,6 +108,9 @@ class V060BackendCompatibilityTests(unittest.TestCase):
             "pocket_tts_small": 24000,
             "zonos2": 44100,
             "zonos3": 44100,
+            "chotu_tts": 24000, "irodori_tts_v5": 48000, "libra_tts": 24000,
+            "neutts_mini": 24000, "vieneu_v3_turbo": 48000,
+            "voxtream3": 24000, "zonos3_small": 44100,
         }
         # 已接入目录但暂未开放流式档案的家族放这里（当前为空）。
         pending_onboarding = set()

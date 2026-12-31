@@ -221,6 +221,8 @@ class ManagedASR:
             if limit and duration is not None and duration > limit:
                 chunks = [path for path, _ in self.backend._split_wav_chunks(wav, limit, pad_to_max=False)]
             options = self.backend._merged_options(profile, None, "")
+            if entry["family"] == "tinyasr" and not options.get("language"):
+                raise ValueError("该 TinyASR 语言包包含多种语言，请在语音识别中指定语言后转写原文。")
             texts = []
             for chunk in chunks:
                 check_cancelled()

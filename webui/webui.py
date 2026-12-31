@@ -55,10 +55,12 @@ import requests
 import gradio as gr
 try:
     from .parameter_i18n import localize_parameter
+    from .model_manager_webui import independent_gguf
     from .ace_step_controls import CONTROLS as ACE_CONTROLS, normalize_options as normalize_ace_options
     from .vc_controls import normalize_options as normalize_vc_options
 except ImportError:
     from parameter_i18n import localize_parameter
+    from model_manager_webui import independent_gguf
     from ace_step_controls import CONTROLS as ACE_CONTROLS, normalize_options as normalize_ace_options
     from vc_controls import normalize_options as normalize_vc_options
 
@@ -722,7 +724,7 @@ ASR_TASKS = ("asr",)
 GEN_TASKS = ("gen",)   # music/SFX generation, served via the generic /v1/tasks/run route
 VC_TASKS = ("vc", "svc", "s2s")           # 声音转换：源音频 + 目标音色，走 /v1/tasks/run
 SEP_TASKS = ("sep",)                      # 音源分离：多轨 named_audio_outputs
-ANALYZE_TASKS = ("vad", "diar", "align", "midi", "turn", "cls", "wake")
+ANALYZE_TASKS = ("vad", "diar", "align", "midi", "turn", "cls", "wake", "spk")
 VDES_TASKS = ("vdes",)                    # 声音设计：文字 + 音色描述，走 /v1/audio/speech
 
 # Per-family behavior for the TTS tab, keyed by catalog `family`. This is how we
@@ -1177,6 +1179,9 @@ _UPDATED_STREAMING_RATES = {
     # 0.7.7 接入的上游 v0.9.4–v0.9.7 新流式 TTS（采样率见各 docs/models/*.md）。
     "gigaedge_tts": 24000, "m5_tts": 24000, "pocket_tts_small": 24000,
     "zonos2": 44100, "zonos3": 44100,
+    "chotu_tts": 24000, "irodori_tts_v5": 48000, "libra_tts": 24000,
+    "neutts_mini": 24000, "vieneu_v3_turbo": 48000,
+    "voxtream3": 24000, "zonos3_small": 44100,
 }
 
 
@@ -1185,7 +1190,7 @@ def profile_for(entry):
     family = entry.get("family", "")
     if family in _UPDATED_STREAMING_RATES and entry.get("task") in TTS_TASKS:
         prof.update(supports_streaming=True, stream_sample_rate=_UPDATED_STREAMING_RATES[family])
-        if family == "moss_tts_nano":
+        if family in {"moss_tts_nano", "vieneu_v3_turbo"}:
             prof["stream_channels"] = 2
     prof["input_hint_en"] = MODEL_HINTS_EN.get(entry.get("family", ""), "")
     if entry.get("profile"):
@@ -2150,7 +2155,14 @@ def _model_path_candidates(path):
         suffix = relative[len(prefix):]
         return tuple(_normalized_runtime_path(os.path.join(root, suffix))
                      for root in MODEL_SEARCH_ROOTS)
-    return (_normalized_runtime_path(os.path.join(BUNDLE_ROOT, relative)),)
+    bundled = _normalized_runtime_path(os.path.join(BUNDLE_ROOT, relative))
+    if relative.startswith("assets" + os.sep) and not os.path.exists(bundled):
+        # In a dev checkout the adjacent portable bundle may predate the
+        # current built-in models. Always prefer its assets when present.
+        project_asset = _normalized_runtime_path(os.path.join(PROJECT_ROOT, relative))
+        if project_asset != bundled:
+            return bundled, project_asset
+    return (bundled,)
 
 
 def _missing_required_files_for(path, download_id, additional_ids=()):
@@ -2205,10 +2217,13 @@ def catalog_models():
     out = []
     for m in CATALOG.get("models", []):
         entry = dict(m)
+        # A directory can contain several independent packs. An installed
+        # sibling must neither satisfy this entry nor be removed with it.
+        package_path = m["path"] if m.get("package_file") else m.get("download_path") or m.get("path", "")
         package_states = [
             (path, _missing_required_files_for(path, entry.get("download_id"),
                                              entry.get("additional_download_ids", ())))
-            for path in _model_path_candidates(m.get("download_path") or m.get("path", ""))
+            for path in _model_path_candidates(package_path)
         ]
         legacy_states = [
             (path, _missing_required_files_for(path, entry.get("legacy_download_id")
@@ -2600,8 +2615,11 @@ def _option_aliases(entry):
 def params_for(model_id):
     """Advanced-parameter specs: catalog id override, then family fallback."""
     entry = catalog_by_id(model_id) if model_id else None
-    if not entry:
-        return []
+    return params_for_entry(entry) if entry else []
+
+
+def params_for_entry(entry):
+    """Build controls from one known catalog entry without probing the entire disk again."""
     specs = MODEL_PARAMS.get(entry.get("id", ""))
     if specs is None:
         specs = MODEL_PARAMS.get(entry.get("family", ""), [])
@@ -3298,6 +3316,9 @@ def _staged_bytes(entry):
     if not target:
         return None
     staging_root = os.path.abspath(os.path.join(MODELS_ROOT, MODEL_STAGING_ROOT_NAME))
+    name = independent_gguf(entry.get("family"), package.get("required_files", ()))
+    if name:
+        target = os.path.join(target, name)
     staging = os.path.abspath(os.path.join(staging_root, target))
     try:
         safe = os.path.commonpath((staging_root, staging)) == staging_root
@@ -3305,6 +3326,8 @@ def _staged_bytes(entry):
         safe = False
     if safe and os.path.isdir(staging):
         return _dir_size_bytes(staging)
+    if name:
+        return None
 
     # Upgrade compatibility: the previous manager used a new hidden temp
     # directory for every attempt. The fixed manager adopts only the largest one,
@@ -3936,6 +3959,12 @@ def _existing_gguf_path(entry):
         return model_path
     if not os.path.isdir(model_path):
         return None
+    if entry.get("primary_gguf"):
+        # A split model has one loadable backbone plus required companions.
+        if _missing_required_files_for(model_path, entry.get("download_id")):
+            return None
+        primary = os.path.join(model_path, entry["primary_gguf"])
+        return primary if os.path.isfile(primary) else None
     if entry.get('family') == 'lfm3_audio':
         return _declared_package_gguf_path(entry)
     default = os.path.join(model_path, "model.gguf")
@@ -4866,6 +4895,22 @@ def _prepare_asr_input(audio_path, prof, stream=False, options=None):
     return wav_path
 
 
+def tinyasr_language(entry, language, options):
+    """TinyASR does not auto-detect. Use a fixed language only for a monolingual pack."""
+    supported = entry["languages"]
+    def code(value):
+        return str(value or "").strip().lower().replace("_", "-").split("-")[0]
+    selected = code(language)
+    requested = code(options.get("language"))
+    if selected in {"", "auto"}:
+        selected = requested or (supported[0] if len(supported) == 1 else "")
+    if selected not in supported or (requested and requested != selected):
+        raise gr.Error(_t("TinyASR 请指定所选语言包支持的语言（{langs}），或切换语言包。",
+                          "Choose a language supported by this TinyASR pack ({langs}) or switch packs.",
+                          langs=" / ".join(supported)))
+    return selected
+
+
 def do_asr(model, audio_path, language="", context="", dialogue=False, stream=False,
            adv_values=None, adv_options="", detail_results=None, *, asr_runtime=None, cancel=None):
     """生成器：非流式路径只 yield 一次最终结果（行为与旧版 return 完全一致——
@@ -4882,6 +4927,9 @@ def do_asr(model, audio_path, language="", context="", dialogue=False, stream=Fa
             prof = {**prof, "default_options": {**prof.get("default_options", {}),
                                                "instruct": context.strip()}}
         options = _merged_options(prof, adv_values, adv_options)
+        if entry and entry.get("family") == "tinyasr":
+            language = tinyasr_language(entry, language, options)
+            options["language"] = language
         runtime_args = {"runtime": asr_runtime, "cancel": cancel} if asr_runtime is not None else {}
         route_args = {"server_url": asr_runtime.server_url, "cancel": cancel} if asr_runtime is not None else {}
         audio_path = _prepare_asr_input(audio_path, prof, stream=stream and not dialogue,
@@ -5132,7 +5180,7 @@ def do_music_gen(model, text, lyrics, source_audio, duration, seed,
             if not (text or "").strip() and route in {"complete", "lego", "extract"}:
                 tracks = ", ".join(options.get("complete_track_classes", [])) or options.get("track_name", "")
                 text = f"{route}: {tracks}"
-        if not (text or "").strip() and not (entry and entry.get("family") == "magenta_realtime_2" and source_audio):
+        if not (text or "").strip() and not (entry and entry.get("family") in {"magenta_realtime_2", "magenta_realtime_3"} and source_audio):
             raise gr.Error(_t("请输入音乐/音效提示词", "Enter a music or sound prompt."))
         if prof.get("require_source_audio") and not source_audio:
             raise gr.Error(_t("该任务需要源音频。", "This task requires source audio."))
@@ -5169,7 +5217,7 @@ def do_music_gen(model, text, lyrics, source_audio, duration, seed,
         if duration is not None and float(duration) != 0:
             duration_value = float(duration)
             if duration_value > 0 or not prof.get("omit_nonpositive_duration"):
-                if family in {"auk", "controlfoley", "midashenglm_gen", "magenta_realtime_2"}:
+                if family in {"auk", "controlfoley", "midashenglm_gen", "magenta_realtime_2", "magenta_realtime_3"}:
                     if duration_value > 0:
                         options.setdefault("duration_sec", duration_value)
                 elif family not in {"yue2", "firered_audio"}:
@@ -5607,7 +5655,20 @@ def do_analyze(model, audio_path, transcript, language, adv_values=None, adv_opt
         if result_files is not None:
             result_files.extend(artifacts)
         artifact_path = artifacts[0] if artifacts else None
-        if task == "midi" and not artifact_path:
+        if task == "spk":
+            embedding = next((a for a in data.get("artifacts") or []
+                              if a.get("kind") == "speaker_embedding" and a.get("payload")), None)
+            if not embedding or not artifact_path:
+                raise gr.Error(_t("未收到说话人特征文件。", "No speaker embedding was returned."))
+            dimension = str((embedding.get("meta") or {}).get("embedding_dim", ""))
+            if dimension.isdigit():
+                lines.append(_t("已提取 {dim} 维说话人特征，向量文件可在下方下载。",
+                                "Extracted a {dim}-dimensional speaker embedding. Download the vector below.",
+                                dim=dimension))
+            else:
+                lines.append(_t("已提取说话人特征，向量文件可在下方下载。",
+                                "Speaker embedding extracted. Download the vector below."))
+        if task == "midi" and entry.get("family") != "beat_this" and not artifact_path:
             raise gr.Error(_t("server 没有返回乐谱产物。",
                               "The server returned no score artifact."))
         custom = data.get("custom_schema_output")
@@ -5651,7 +5712,7 @@ def do_analyze(model, audio_path, transcript, language, adv_values=None, adv_opt
                 lines.append(f"{_fmt_ts(w['start_sample'])} → {_fmt_ts(w['end_sample'])}"
                              f"　{w.get('word', '')}")
         if data.get("text"):
-            if task == "midi" and entry.get("family") != "sheetsage2":
+            if task == "midi" and entry.get("family") not in {"sheetsage2", "beat_this"}:
                 try:
                     events = json.loads(data["text"])
                 except (TypeError, ValueError):
