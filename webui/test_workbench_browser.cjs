@@ -341,6 +341,21 @@ async function snapshot(page, name) {
 }
 
 const cases = [
+  ['model details validate original sources before rendering download actions', async (page, backend) => {
+    const entry=backend.models.find(model=>model.id==='tts-one');
+    Object.assign(entry,{installed:false,installable:true,original_sources:[
+      'https://huggingface.co/example/upstream',
+      {label:'TelegramMessenger/TinyASR',url:'https://huggingface.co/TelegramMessenger/TinyASR'},
+      null,'not a URL',{url:'javascript:alert(1)'}
+    ]});
+    await page.locator('[data-route="models"]').click();
+    await page.locator('#model-list [data-model="tts-one"]').click();
+    const panel=page.locator('#model-detail');
+    await panel.getByRole('button',{name:'下载模型',exact:true}).waitFor();
+    assert.deepEqual(await panel.locator('a.detail-source').evaluateAll(links=>links.map(link=>link.href)),[
+      'https://huggingface.co/example/upstream','https://huggingface.co/TelegramMessenger/TinyASR'
+    ]);
+  }],
   ['model deletion confirms shared entries and preserves parameters after reinstall', async (page, backend) => {
     await task(page,'tts','TTS One');
     await page.locator('[data-input-key="text"]').fill('保留我的合成文本');

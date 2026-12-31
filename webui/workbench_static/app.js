@@ -1823,7 +1823,8 @@ function renderModelDetail(model) {
   else{actions.append(button('需要手动准备权重','button secondary full',()=>{}));actions.lastChild.disabled=true;if(model.install_path)actions.append(button('复制模型位置','button secondary full',async()=>{try{await navigator.clipboard.writeText(model.install_path);showToast('模型位置已复制');}catch{showToast('请选中上方模型位置手动复制。');}}));}
   if(model.deletable)actions.append(button('删除本地模型','button danger full',event=>runAction(event.currentTarget,()=>showModelDeletion(model.id))));
   children.push(actions);
-  const sources=[...(model.sources?.length?model.sources.map(s=>({url:s.url,label:'适配权重 · '+s.label})):[{url:model.source,label:'查看模型来源'}]),...(model.original_sources||[]).map(url=>({url,label:'原作者模型 · '+new URL(url).pathname.slice(1)}))];
+  const originals=Array.isArray(model.original_sources)?model.original_sources.map(sourceLink).filter(Boolean):[];
+  const sources=[...(model.sources?.length?model.sources.map(s=>({url:s.url,label:'适配权重 · '+s.label})):[{url:model.source,label:'查看模型来源'}]),...originals.map(url=>({url,label:'原作者模型 · '+new URL(url).pathname.slice(1)}))];
   for(const source of sources){const url=sourceLink(source.url);if(url){const a=rawNode('a','detail-source',source.label+' ↗');a.href=url;a.target='_blank';a.rel='noopener noreferrer';children.push(a);}}
   if(model.info_checked_at)children.push(node('p','field-help',`资料核对：${model.info_checked_at}`));
   if(model.files?.length){const details=node('details','details-files');details.append(node('summary','',`模型文件（${model.files.length}）`));const list=node('ul');for(const f of model.files)list.append(rawNode('li','',typeof f==='string'?f:f.name||f.path||shortText(f)));details.append(list);children.push(details);}

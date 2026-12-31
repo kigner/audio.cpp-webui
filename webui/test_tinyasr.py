@@ -53,6 +53,7 @@ class TinyASRTests(unittest.TestCase):
             info = MODEL_INFO["models"][m["id"]]
             self.assertEqual(info["package_ids"], [package.id])
             self.assertEqual(info["sources"][0]["revision"], package.download["revision"])
+            self.assertEqual(info["original_sources"], ["https://huggingface.co/TelegramMessenger/TinyASR"])
             self.assertGreater(info["size_bytes"], 0)
         self.assertEqual(MODEL_INFO["models"]["tinyasr-zh"]["size_bytes"], 54968032)
 
